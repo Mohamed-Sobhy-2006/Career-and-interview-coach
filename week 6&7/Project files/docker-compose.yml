@@ -1,24 +1,23 @@
-﻿services:
-
+services:
   backend:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: ai-resume-backend
     ports:
       - "8000:8000"
     env_file:
       - .env
+    environment:
+      DATABASE_PATH: /app/data/database.db
     volumes:
-      - ./backend/resume_analyzer.db:/app/backend/resume_analyzer.db
+      - coach_database:/app/data
+      - coach_chroma:/app/chroma_db
       - ./uploads:/app/uploads
-      - ./chroma_db:/app/chroma_db
-      - ./knowledge_base:/app/knowledge_base
+      - ./knowledge_base:/app/knowledge_base:ro
     restart: unless-stopped
 
   frontend:
     image: nginx:alpine
-    container_name: ai-resume-frontend
     ports:
       - "5500:80"
     volumes:
@@ -26,3 +25,7 @@
     depends_on:
       - backend
     restart: unless-stopped
+
+volumes:
+  coach_database:
+  coach_chroma:

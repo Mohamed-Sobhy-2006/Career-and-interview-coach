@@ -4,5 +4,10 @@ __pycache__
 .git
 .vscode
 .env
+.env.*
+!.env.example
+*.db
+*.sqlite
+*.sqlite3
 chroma_db
 uploads

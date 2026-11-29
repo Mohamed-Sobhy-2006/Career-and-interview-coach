@@ -20,12 +20,12 @@ uploads/*
 !uploads/.gitkeep
 
 # Database
-*.db
-*.sqlite
-*.sqlite3
+# *.db
+# *.sqlite
+# *.sqlite3
 
 # Vector database
-chroma_db/
+# chroma_db/
 
 # Python cache
 .pytest_cache/

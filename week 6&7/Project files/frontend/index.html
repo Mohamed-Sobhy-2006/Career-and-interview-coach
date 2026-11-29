@@ -7,10 +7,10 @@
 
   <meta
     name="description"
-    content="AI-powered resume analysis and career guidance."
+    content="An AI career and interview coach that adapts to your needs."
   >
 
-  <title>ResumePilot — AI Resume Analyzer</title>
+  <title>Career &amp; Interview Coach — ResumePilot</title>
 
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -670,6 +670,24 @@
           </div>
 
 
+          <section class="panel llm-test-panel" aria-labelledby="llm-test-title">
+            <div class="llm-test-copy">
+              <p class="eyebrow">AI CONNECTION CHECK</p>
+              <h2 id="llm-test-title">Test the AI provider</h2>
+              <p>Send one short test request using the account signed in to this workspace. No resume or chat content is sent.</p>
+              <p class="llm-test-account">Signed in as <strong id="llm-test-account">your account</strong></p>
+            </div>
+            <div class="llm-test-actions">
+              <button class="button button-primary" type="button" data-action="llm-test">
+                Test AI connection
+              </button>
+              <p id="llm-test-status" role="status" aria-live="polite" data-state="idle">
+                Ready to test. This makes one provider request.
+              </p>
+            </div>
+          </section>
+
+
           <div class="lower-grid">
 
             <section class="panel quiet-panel">
@@ -1074,10 +1092,17 @@
 
               <div class="match-score" aria-label="Match score">
                 <strong id="match-score">0%</strong>
-                <span>skill match</span>
+                <span id="match-score-label">skill match</span>
               </div>
 
             </div>
+
+            <div
+              id="match-unavailable"
+              class="match-unavailable"
+              role="status"
+              hidden
+            ></div>
 
             <div class="match-explanation panel">
               <p class="eyebrow">WHY THIS MATCH</p>
@@ -1146,6 +1171,16 @@
 
           </div>
 
+          <div class="career-target-job">
+            <label for="career-advisor-job">Target job</label>
+            <select id="career-advisor-job" aria-describedby="career-target-help">
+              <option value="">Choose a target job</option>
+            </select>
+            <p id="career-target-help">
+              Skill gaps and learning steps are calculated for this job.
+            </p>
+          </div>
+
 
           <div
             id="career-advisor-loading"
@@ -1175,25 +1210,40 @@
               <p class="eyebrow">CAREER ADVISOR AGENT</p>
               <h2>Your next steps</h2>
               <p id="career-advice-text"></p>
+              <p id="career-advisor-message" class="career-advisor-message" hidden></p>
+              <button
+                type="button"
+                id="career-advice-retry"
+                class="button button-secondary"
+                hidden
+              >
+                Retry AI recommendations
+              </button>
             </div>
 
             <div class="advisor-columns">
               <div class="panel advisor-info-card">
                 <p class="eyebrow">SKILLS TO BUILD</p>
                 <h2>Priority gaps</h2>
-                <div id="career-missing-skills" class="skill-tags"></div>
+                <div id="career-missing-skills" class="career-gap-list"></div>
               </div>
 
               <div class="panel advisor-info-card">
                 <p class="eyebrow">YOUR ROADMAP</p>
                 <h2>Practical actions</h2>
-                <div id="career-roadmap" class="advisor-list"></div>
+                <ol id="career-roadmap" class="career-roadmap"></ol>
               </div>
 
               <div class="panel advisor-info-card">
                 <p class="eyebrow">LEARNING RESOURCES</p>
                 <h2>Certifications</h2>
                 <div id="career-certifications" class="advisor-list"></div>
+              </div>
+
+              <div class="panel advisor-info-card">
+                <p class="eyebrow">LEARNING RESOURCES</p>
+                <h2>Courses and references</h2>
+                <div id="career-learning-resources" class="advisor-list"></div>
               </div>
 
               <div class="panel advisor-info-card">
@@ -1210,102 +1260,117 @@
              CAREER & INTERVIEW COACH
         ========================== -->
 
-        <section class="view" data-section="coach" aria-labelledby="coach-title">
+        <section class="view coach-page" data-section="coach" aria-labelledby="coach-title">
+          <details class="coach-disclosure">
+            <summary>AI practice coach · Learn more</summary>
+            <p>Your selected resume and recent chat may be sent to the configured AI provider; email and phone patterns are redacted. Chat history and resume choice stay in this browser. Avoid sharing sensitive details. The coach does not make hiring decisions.</p>
+          </details>
 
-          <div class="standalone-heading">
-            <h1 id="coach-title" tabindex="-1">Career &amp; Interview Coach</h1>
-            <p>Get feedback on one CV bullet or one interview answer, and see exactly why the AI said it.</p>
-          </div>
-
-          <div class="coach-disclosure panel" role="note" aria-labelledby="coach-disclosure-title">
-            <h2 id="coach-disclosure-title">You are talking to an AI</h2>
-            <p>This coach is an AI assistant, not a recruiter. Its feedback is advice for practice. It does not make hiring decisions and it cannot guarantee or predict a job offer. Use fictional or redacted text only.</p>
-          </div>
-
-          <!-- Onboarding: 1 system does it, 2 co-pilot, 3 user does it -->
-          <div class="coach-onboarding panel" id="coach-onboarding" aria-labelledby="coach-onboarding-title">
-            <div class="coach-panel-head">
-              <h2 id="coach-onboarding-title">Quick start</h2>
-              <button type="button" class="coach-btn coach-btn-quiet" data-coach-action="onboarding-toggle" aria-expanded="true" aria-controls="coach-onboarding-body">Hide quick start</button>
+          <header class="coach-toolbar">
+            <div class="coach-title-block">
+              <h1 id="coach-title" tabindex="-1">Career Coach</h1>
+              <p>CV help, career advice, and interview practice.</p>
             </div>
-
-            <div id="coach-onboarding-body">
-              <fieldset class="coach-fieldset">
-                <legend>Which sounds most like you?</legend>
-                <div id="coach-personas" class="coach-radio-list"><p class="coach-note">Loading…</p></div>
-              </fieldset>
-
-              <ol class="coach-steps" id="coach-steps">
-                <li data-step="1">
-                  <span class="coach-step-state">Current step</span>
-                  <strong>The coach shows an example</strong>
-                  <span>Watch the coach give feedback on a fictional text. Nothing to type.</span>
-                  <button type="button" class="coach-btn" data-coach-action="onboarding-demo">Show me an example</button>
-                </li>
-                <li data-step="2">
-                  <span class="coach-step-state">Next</span>
-                  <strong>You try it, with guidance</strong>
-                  <span>Get a practice template, replace the brackets, and send it.</span>
-                  <button type="button" class="coach-btn" data-coach-action="onboarding-template">Fill a practice template</button>
-                </li>
-                <li data-step="3">
-                  <span class="coach-step-state">Next</span>
-                  <strong>You work on your own</strong>
-                  <span>Send your own text. Help stays under every reply and in this panel.</span>
-                </li>
-              </ol>
-              <p id="coach-step-status" class="coach-note" role="status"></p>
-            </div>
-          </div>
-
-          <!-- Conversation -->
-          <div class="coach-chat panel">
-            <div class="coach-panel-head">
-              <h2 id="coach-chat-title">Conversation</h2>
-              <button type="button" class="coach-btn coach-btn-quiet" data-coach-action="clear">Clear conversation</button>
-            </div>
-
-            <div id="coach-log" class="coach-log" role="log" aria-live="polite" aria-relevant="additions" aria-labelledby="coach-chat-title" tabindex="0"></div>
-
-            <p id="coach-status" class="coach-status" role="status" aria-live="polite" data-state="ready">Ready: loading the coach…</p>
-
-            <form id="coach-form" class="coach-form" novalidate>
-
-              <fieldset class="coach-fieldset" id="coach-focus">
-                <legend>Feedback focus</legend>
-                <div class="coach-radio-list coach-radio-row">
-                  <label class="coach-radio"><input type="radio" name="coach-focus" value="clarity" checked><span><strong>Clarity</strong> Is the point clear and concrete?</span></label>
-                  <label class="coach-radio"><input type="radio" name="coach-focus" value="relevance"><span><strong>Relevance</strong> Does it match the role?</span></label>
-                  <label class="coach-radio"><input type="radio" name="coach-focus" value="evidence"><span><strong>Evidence</strong> Are claims backed by detail?</span></label>
+            <div class="coach-toolbar-controls">
+              <div class="coach-resume" aria-labelledby="coach-resume-title">
+                <label id="coach-resume-title" class="visually-hidden" for="coach-resume-select">Active resume</label>
+                <span id="coach-resume-state" class="coach-resume-state" role="status" aria-live="polite">Loading resumes…</span>
+                <div class="coach-resume-controls">
+                  <select id="coach-resume-select" aria-label="Choose the active resume">
+                    <option value="none">None / paste text instead</option>
+                  </select>
+                  <button type="button" class="coach-btn coach-btn-quiet" id="coach-upload-resume">Upload</button>
                 </div>
-                <p class="coach-note">Changing the focus re-runs your last message with the new focus.</p>
-              </fieldset>
-
-              <div class="coach-checks">
-                <label class="coach-check"><input type="checkbox" id="coach-plain"><span>Plain-language mode (shorter, simpler words)</span></label>
-                <label class="coach-check"><input type="checkbox" id="coach-always-why"><span>Show evidence and rubric automatically</span></label>
+                <p id="coach-resume-summary" class="coach-note"></p>
               </div>
-
-              <details class="coach-extra">
-                <summary>Add an interview question or job requirement (optional)</summary>
-                <label for="coach-question">Interview question</label>
-                <input id="coach-question" type="text" maxlength="500" autocomplete="off">
-                <label for="coach-jd">Job requirement</label>
-                <textarea id="coach-jd" rows="3" maxlength="4000"></textarea>
-              </details>
-
-              <label for="coach-input" class="coach-input-label">Your message</label>
-              <textarea id="coach-input" rows="5" maxlength="4000" aria-describedby="coach-input-hint coach-count" placeholder="Paste one fictional CV bullet or one interview answer"></textarea>
-              <p id="coach-input-hint" class="coach-note">Use fictional or redacted text. Press Ctrl+Enter to send.</p>
-
-              <div class="coach-send-row">
-                <span id="coach-count" class="coach-note">0 / 4000 characters</span>
-                <button type="submit" id="coach-send" class="coach-send">Send</button>
+              <div class="coach-style">
+                <span id="coach-style-label" class="coach-style-label" aria-live="polite">Detecting your style…</span>
+                <button type="button" class="coach-style-chip" id="coach-change-mode" aria-label="Not me? Change mode" aria-expanded="false" aria-controls="coach-mode-options">Not me? Change mode</button>
               </div>
+              <button type="button" class="coach-clear-button" data-action="clear" aria-label="Clear conversation">Clear chat</button>
+            </div>
+          </header>
 
-            </form>
+          <p id="coach-mode-line" class="coach-mode-line coach-transparency-line" role="status" aria-live="polite">I will adapt as you chat.</p>
+          <details class="coach-detected-details">
+            <summary>Why this style?</summary>
+            <p id="coach-confidence" class="coach-note coach-confidence">Confidence: not yet known</p>
+            <ul id="coach-style-signals" class="coach-style-signals"></ul>
+          </details>
+          <div id="coach-mode-options" class="coach-mode-options" role="group" aria-label="Choose coaching style" hidden>
+            <button type="button" class="coach-btn" data-persona="auto">Back to automatic</button>
+            <button type="button" class="coach-btn" data-persona="mariam">Quick CV help</button>
+            <button type="button" class="coach-btn" data-persona="daniel">Interview practice</button>
+            <button type="button" class="coach-btn" data-persona="aiko">Detailed rubric</button>
+          </div>
+          <p id="coach-intent-line" class="coach-intent-line" role="status" aria-live="polite">Current request: not identified yet.</p>
+
+          <details class="coach-extra" id="coach-more">
+            <summary>Options · Feedback focus</summary>
+            <fieldset class="coach-fieldset" id="coach-focus">
+              <legend>Feedback focus</legend>
+              <div class="coach-radio-list coach-radio-row">
+                <label class="coach-radio"><input type="radio" name="coach-focus" value="clarity" checked><span><strong>Clarity</strong> Is the point clear?</span></label>
+                <label class="coach-radio"><input type="radio" name="coach-focus" value="relevance"><span><strong>Relevance</strong> Does it match the role?</span></label>
+                <label class="coach-radio"><input type="radio" name="coach-focus" value="evidence"><span><strong>Evidence</strong> Are claims supported?</span></label>
+              </div>
+            </fieldset>
+            <div class="coach-checks">
+              <label class="coach-check"><input type="checkbox" id="coach-plain"><span>Use shorter, simpler language</span></label>
+              <label class="coach-check"><input type="checkbox" id="coach-always-why"><span>Open explanation details automatically</span></label>
+            </div>
+            <section id="coach-rubric-editor" class="coach-rubric-editor" aria-labelledby="coach-rubric-title" hidden>
+              <h3 id="coach-rubric-title">Editable practice rubric</h3>
+              <p class="coach-note">Set how much each criterion matters. Weights must total 100%.</p>
+              <div class="coach-weight-grid">
+                <label for="coach-weight-clarity">Clarity (%)</label>
+                <input id="coach-weight-clarity" type="number" min="0" max="100" step="1" value="40" data-rubric-weight="clarity">
+                <label for="coach-weight-relevance">Relevance (%)</label>
+                <input id="coach-weight-relevance" type="number" min="0" max="100" step="1" value="30" data-rubric-weight="relevance">
+                <label for="coach-weight-evidence">Evidence (%)</label>
+                <input id="coach-weight-evidence" type="number" min="0" max="100" step="1" value="30" data-rubric-weight="evidence">
+              </div>
+              <button type="button" class="coach-btn" data-action="save-rubric">Save rubric</button>
+            </section>
+            <label for="coach-question">Interview question</label>
+            <input id="coach-question" type="text" maxlength="500" autocomplete="off">
+            <label for="coach-jd">Job requirement</label>
+            <textarea id="coach-jd" rows="3" maxlength="4000"></textarea>
+          </details>
+
+          <div class="coach-chat">
+            <div id="coach-log" class="coach-log" role="log" aria-live="polite" aria-relevant="additions" aria-labelledby="coach-chat-title" tabindex="0">
+              <div id="coach-empty-state" class="coach-empty-state">
+                <span class="coach-empty-icon" aria-hidden="true">✦</span>
+                <h2 id="coach-chat-title">What would you like to work on?</h2>
+                <p>Choose a starting point or tell me in your own words.</p>
+                <div id="coach-empty-suggestions" class="coach-suggestions" role="group" aria-label="Conversation starters">
+                  <button type="button" class="coach-chip" data-suggestion="Summarize my CV">Summarize my CV</button>
+                  <button type="button" class="coach-chip" data-suggestion="Fix one line for me">Fix one line</button>
+                  <button type="button" class="coach-chip" data-suggestion="Start interview practice">Practice interview</button>
+                </div>
+              </div>
+            </div>
+            <p id="coach-status" class="coach-status" role="status" aria-live="polite" data-state="ready">Ready: loading the coach…</p>
           </div>
 
+          <form id="coach-form" class="coach-form" novalidate>
+            <div class="coach-suggestions" id="coach-suggestions" role="group" aria-label="Suggested requests">
+              <button type="button" class="coach-chip" data-suggestion="Help me improve one CV line">Quick CV help</button>
+              <button type="button" class="coach-chip" data-suggestion="Start interview practice">Interview practice</button>
+              <button type="button" class="coach-chip" data-persona-suggestion="aiko" data-suggestion="Show the rubric weights and explain the scoring" hidden>Detailed rubric</button>
+              <button type="button" class="coach-chip" data-suggestion="Summarize my CV">Summarize my CV</button>
+            </div>
+            <label for="coach-input" class="coach-input-label visually-hidden">Your message</label>
+            <div class="coach-compose-row">
+              <textarea id="coach-input" rows="2" maxlength="4000" aria-label="Your message" aria-describedby="coach-input-hint coach-count" placeholder="Message your career coach…"></textarea>
+              <button type="submit" id="coach-send" class="coach-send" aria-label="Send message">Send</button>
+            </div>
+            <div class="coach-compose-meta">
+              <span id="coach-input-hint" class="coach-note">Enter to send · Shift+Enter for a new line</span>
+              <span id="coach-count" class="coach-note">0 / 4000 characters</span>
+            </div>
+          </form>
         </section>
 
       </div>

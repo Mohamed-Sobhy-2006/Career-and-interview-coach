@@ -1,22 +1,10 @@
-import os
+"""Run the offline Career & Interview Coach tests without calling an LLM."""
 
-from dotenv import load_dotenv
-from huggingface_hub import InferenceClient
+from pathlib import Path
 
-load_dotenv()
+import pytest
 
-client = InferenceClient(
-    api_key=os.environ["HF_TOKEN"]
-)
 
-completion = client.chat.completions.create(
-    model="Qwen/Qwen3-0.6B:featherless-ai",
-    messages=[
-        {
-            "role": "user",
-            "content": "What is the capital of France?"
-        }
-    ],
-)
-
-print(completion.choices[0].message)
+if __name__ == "__main__":
+    tests = Path(__file__).resolve().parent / "tests" / "test_coach.py"
+    raise SystemExit(pytest.main(["-q", str(tests)]))

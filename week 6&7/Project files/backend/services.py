@@ -1,15 +1,18 @@
 from pathlib import Path
 import json
+import logging
 import os
 import re
 
 #from openai import OpenAI
 
 from dotenv import load_dotenv
+from pydantic import ValidationError
 from pypdf import PdfReader
 from docx import Document
 
 from groq import Groq
+from google import genai
 from huggingface_hub import InferenceClient
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
@@ -17,10 +20,11 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 import chromadb
 from sentence_transformers import SentenceTransformer
 
+try:
+    from .models import CareerAdviceAnalysis, ResumeAnalysis
+except ImportError:
+    from models import CareerAdviceAnalysis, ResumeAnalysis
 
-# ============================================================
-# Configuration
-# ============================================================
 
 # ============================================================
 # Configuration
@@ -28,158 +32,129 @@ from sentence_transformers import SentenceTransformer
 
 BASE_DIR = Path(__file__).resolve().parent
 ENV_PATH = BASE_DIR.parent / ".env"
+load_dotenv(dotenv_path=ENV_PATH, override=False)
 
-load_dotenv(dotenv_path=ENV_PATH)
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "groq").strip().lower()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+HF_TOKEN = os.getenv("HF_TOKEN", "")
+HF_MODEL = os.getenv("HF_MODEL", "Qwen/Qwen3-0.6B")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-base-en-v1.5")
 
-LLM_PROVIDER = os.getenv(
-    "LLM_PROVIDER",
-    "groq"
-).lower()
-
-HF_TOKEN = os.getenv(
-    "HF_TOKEN"
-)
-
-HF_MODEL = os.getenv(
-    "HF_MODEL",
-    "Qwen/Qwen3-0.6B"
-)
-
-GROQ_API_KEY = os.getenv(
-    "GROQ_API_KEY"
-)
-
-GROQ_MODEL = os.getenv(
-    "GROQ_MODEL",
-    "llama-3.3-70b-versatile"
-)
-
-
-EMBEDDING_MODEL = os.getenv(
-    "EMBEDDING_MODEL",
-    "BAAI/bge-base-en-v1.5"
-)
-
-
-# ============================================================
-# LLM Clients
-# ============================================================
-
-groq_client = None
-hf_client = None
-
-
-if LLM_PROVIDER == "groq":
-
-    if not GROQ_API_KEY:
-        raise ValueError(
-            "GROQ_API_KEY is missing."
-        )
-
-    groq_client = Groq(
-        api_key=GROQ_API_KEY
-    )
-
-elif LLM_PROVIDER in ["huggingface", "hf"]:
-
-    if not HF_TOKEN:
-        raise ValueError(
-            "HF_TOKEN is missing."
-        )
-
-    hf_client = InferenceClient(
-        api_key=HF_TOKEN
-    )
-
-else:
-    raise ValueError(
-        "Invalid LLM_PROVIDER. Choose: groq or huggingface."
-    )
+logger = logging.getLogger(__name__)
+_groq_client = None
+_hf_client = None
+_gemini_client = None
 
 
 # ============================================================
 # LLM Generation
 # ============================================================
 
-def generate_text(prompt: str) -> str:
-    """
-    Generate a response from the configured LLM.
-    All current callers expect JSON, so Groq is explicitly asked
-    to return JSON instead of free-form text.
-    """
+def generate_text_with_provider(
+    prompt: str,
+    *,
+    json_mode: bool = False,
+    max_tokens: int = 1500,
+    metadata: dict | None = None,
+) -> tuple[str, str]:
+    """Return generated text and provider while logging only response metadata."""
+    global _groq_client, _hf_client, _gemini_client
+    response_metadata = metadata if metadata is not None else {}
 
-    if LLM_PROVIDER == "groq":
-
-        response = groq_client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a reliable assistant. "
-                        "When asked for structured output, return "
-                        "one valid JSON object only. Do not use "
-                        "Markdown fences or add explanations."
-                    )
-                },
-                {
-                    "role": "user",
-                    "content": prompt
-                }
-            ],
-            # response_format={"type": "json_object"},
-            temperature=0,
-            max_tokens=2500
-        )
-
+    def call_groq():
+        global _groq_client
+        if not GROQ_API_KEY:
+            raise RuntimeError("Groq is not configured.")
+        if _groq_client is None:
+            _groq_client = Groq(api_key=GROQ_API_KEY, timeout=30, max_retries=1)
+        request = {
+            "model": GROQ_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+            "temperature": 0.2,
+        }
+        if json_mode:
+            request["response_format"] = {"type": "json_object"}
+        response = _groq_client.chat.completions.create(**request)
         choice = response.choices[0]
-
-        print("\n========== GROQ DEBUG ==========")
-
-        print("Model:", response.model)
-        print("Finish Reason:", choice.finish_reason)
-        print("Content:", repr(choice.message.content))
-        print("Usage:", response.usage)
-
-        print("================================\n")
-
+        response_metadata["finish_reason"] = choice.finish_reason
+        response_metadata["provider"] = "groq"
         content = choice.message.content
-
-        if not content or not content.strip():
-
-            raise ValueError(
-                f"Groq returned empty content. "
-                f"Finish reason: {choice.finish_reason}"
-            )
-
+        if not content:
+            raise RuntimeError("Groq returned an empty response.")
         return content.strip()
 
-    response = hf_client.chat.completions.create(
-        model=HF_MODEL,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "Return valid JSON only when the task requests "
-                    "JSON. Do not add Markdown fences or explanations."
-                )
-            },
-            {
-                "role": "user",
-                "content": prompt
-            }
-        ],
-        temperature=0,
-        max_tokens=2500
-    )
-
-    content = response.choices[0].message.content
-    if not content or not content.strip():
-        raise ValueError(
-            "The Hugging Face model returned an empty response."
+    def call_hugging_face():
+        global _hf_client
+        if not HF_TOKEN:
+            raise RuntimeError("Hugging Face is not configured.")
+        if _hf_client is None:
+            _hf_client = InferenceClient(api_key=HF_TOKEN, timeout=30)
+        response = _hf_client.chat.completions.create(
+            model=HF_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=max_tokens,
         )
+        choice = response.choices[0]
+        response_metadata["finish_reason"] = getattr(choice, "finish_reason", None)
+        response_metadata["provider"] = "huggingface"
+        content = choice.message.content
+        if not content:
+            raise RuntimeError("Hugging Face returned an empty response.")
+        return content.strip()
 
-    return content.strip()
+    def call_gemini():
+        global _gemini_client
+        if not GEMINI_API_KEY:
+            raise RuntimeError("Gemini is not configured.")
+        if _gemini_client is None:
+            _gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+        response = _gemini_client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+        )
+        response_metadata["finish_reason"] = None
+        response_metadata["provider"] = "gemini"
+        if not response.text:
+            raise RuntimeError("Gemini returned an empty response.")
+        return response.text.strip()
+
+    providers = {
+        "groq": (("groq", call_groq), ("huggingface", call_hugging_face)),
+        "huggingface": (("huggingface", call_hugging_face), ("groq", call_groq)),
+        "hf": (("huggingface", call_hugging_face), ("groq", call_groq)),
+        "gemini": (
+            ("gemini", call_gemini),
+            ("groq", call_groq),
+            ("huggingface", call_hugging_face),
+        ),
+    }
+    for provider_name, provider in providers.get(LLM_PROVIDER, providers["groq"]):
+        response_metadata.clear()
+        try:
+            content = provider()
+            return content, provider_name
+        except Exception as error:
+            logger.warning(
+                "LLM provider failed: provider=%s prompt_chars=%d error_type=%s",
+                provider_name,
+                len(prompt),
+                type(error).__name__,
+            )
+    raise RuntimeError("All configured LLM providers are unavailable.")
+
+
+def generate_text(prompt: str, *, json_mode: bool = False, max_tokens: int = 1500) -> str:
+    """Generate text using the configured provider and its fallback chain."""
+    text, _ = generate_text_with_provider(
+        prompt,
+        json_mode=json_mode,
+        max_tokens=max_tokens,
+    )
+    return text
 
 
 # ============================================================
@@ -187,82 +162,58 @@ def generate_text(prompt: str) -> str:
 # ============================================================
 
 def parse_json(response: str):
-    """
-    Parse a JSON object returned by the LLM.
-    Handles Markdown code fences and text surrounding the JSON.
-    """
-
-    if response is None:
-        raise ValueError("LLM returned an empty response (None).")
-
-    response = str(response).strip()
-
-    if not response:
-        raise ValueError("LLM returned an empty response.")
-
-    # Remove common Markdown code fences.
-    response = re.sub(r"^```(?:json)?\\s*", "", response, flags=re.IGNORECASE)
-    response = re.sub(r"\\s*```$", "", response)
     response = response.strip()
+    fenced_json = re.search(
+        r"```(?:json)?\s*(.*?)```",
+        response,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if fenced_json:
+        response = fenced_json.group(1).strip()
 
     try:
-        result = json.loads(response)
-        if not isinstance(result, dict):
-            raise ValueError("LLM JSON response must be a JSON object.")
-        return result
-
-    except json.JSONDecodeError:
-        # Find the first complete JSON object, while respecting
-        # braces that may appear inside quoted strings.
-        start = response.find("{")
-        if start == -1:
-            raise ValueError(
-                "LLM did not return JSON. Response was: "
-                + response[:500]
-            )
-
-        depth = 0
+        return json.loads(response)
+    except json.JSONDecodeError as full_error:
         in_string = False
         escaped = False
+        depth = 0
+        object_start = None
 
-        for index in range(start, len(response)):
-            char = response[index]
+        for index, character in enumerate(response):
+            if depth == 0:
+                if character == "{":
+                    object_start = index
+                    depth = 1
+                continue
 
             if in_string:
                 if escaped:
                     escaped = False
-                elif char == "\\\\":
+                elif character == "\\":
                     escaped = True
-                elif char == '"':
+                elif character == '"':
                     in_string = False
                 continue
 
-            if char == '"':
+            if character == '"':
                 in_string = True
-            elif char == "{":
+            elif character == "{":
                 depth += 1
-            elif char == "}":
+            elif character == "}" and depth:
                 depth -= 1
-                if depth == 0:
-                    json_text = response[start:index + 1]
+                if depth == 0 and object_start is not None:
                     try:
-                        result = json.loads(json_text)
+                        return json.loads(response[object_start:index + 1])
                     except json.JSONDecodeError as error:
                         raise ValueError(
-                            f"LLM returned malformed JSON: {error}. "
-                            f"Response was: {response[:500]}"
+                            f"Invalid JSON object at character {error.pos}: {error.msg}."
                         ) from error
 
-                    if not isinstance(result, dict):
-                        raise ValueError(
-                            "LLM JSON response must be a JSON object."
-                        )
-                    return result
-
+        if depth:
+            raise ValueError("JSON object is incomplete or truncated.")
         raise ValueError(
-            "LLM returned incomplete JSON. Response was: "
-            + response[:500]
-        )
+            f"No complete JSON object found; {full_error.msg} at character {full_error.pos}."
+        ) from full_error
 
 
 # ============================================================
@@ -329,9 +280,71 @@ def extract_resume_text(
 # Resume Analysis
 # ============================================================
 
-def analyze_resume(
-    resume_text: str
-):
+RESUME_ANALYSIS_CHUNK_CHARS = 8000
+MAX_RESUME_ANALYSIS_CHARS = 80000
+
+
+def split_resume_text(text: str, max_chars: int = RESUME_ANALYSIS_CHUNK_CHARS):
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = min(start + max_chars, len(text))
+        if end < len(text):
+            boundary = max(
+                text.rfind("\n", start + max_chars // 2, end),
+                text.rfind(" ", start + max_chars // 2, end),
+            )
+            if boundary > start:
+                end = boundary
+        chunks.append(text[start:end])
+        start = end
+    return chunks
+
+
+def parse_resume_analysis(response: str):
+    try:
+        raw_result = parse_json(response)
+    except ValueError as error:
+        logger.warning("Resume analysis JSON parsing failed: %s", error)
+        raise
+
+    try:
+        return ResumeAnalysis.model_validate(raw_result).model_dump()
+    except ValidationError as error:
+        field_errors = [
+            f"{'.'.join(str(part) for part in item['loc'])}:{item['type']}"
+            for item in error.errors(include_input=False)
+        ]
+        logger.warning("Resume analysis schema validation failed: %s", ", ".join(field_errors))
+        raise ValueError(
+            "Resume analysis has invalid fields: " + ", ".join(field_errors)
+        ) from error
+
+
+def generate_resume_json(prompt: str, max_tokens: int = 4096):
+    metadata = {}
+    response, provider = generate_text_with_provider(
+        prompt,
+        json_mode=True,
+        max_tokens=max_tokens,
+        metadata=metadata,
+    )
+    finish_reason = metadata.get("finish_reason")
+    if finish_reason == "length":
+        logger.warning(
+            "Resume JSON response truncated: provider=%s prompt_chars=%d response_chars=%d finish_reason=length max_tokens=%d",
+            provider,
+            len(prompt),
+            len(response),
+            max_tokens,
+        )
+        raise ValueError(
+            f"{provider} truncated the JSON response at max_tokens={max_tokens}."
+        )
+    return response
+
+
+def _analyze_resume_chunk(resume_text: str):
 
     prompt = f"""
 You are an expert Resume Analyzer.
@@ -507,6 +520,26 @@ Examples:
 
 "deep-learning" -> "Deep Learning"
 
+--------------------------------------------------
+
+7. EXTRACT COMPLETE, EVIDENCE-BASED HISTORY
+
+Include each distinct work role, project, accomplishment, and education entry
+that is explicitly present in this resume. Keep each entry concise, but do not
+silently omit entries because they use a repeated format. Use an empty array
+only when the resume contains no evidence for that field.
+
+Write a short summary grounded in the resume. Never invent facts.
+
+STRENGTHS AND WEAKNESSES
+
+"strengths" and "weaknesses" MUST be JSON arrays, each with 3 to 5 short,
+specific strings grounded only in this resume and the selected job, if any.
+Strengths must cite demonstrated evidence. Weaknesses must describe observable
+resume gaps (for example, an achievement without a result), never assumed
+personal deficiencies or skills. If the resume does not support three distinct
+items, return only the supported items rather than inventing details.
+
 ==================================================
 OUTPUT FORMAT
 ==================================================
@@ -531,20 +564,57 @@ Resume:
 {resume_text}
 """
 
-    response = generate_text(
+    try:
+        return parse_resume_analysis(generate_resume_json(prompt))
+    except ValueError as first_error:
+        previous_error = str(first_error)
+        logger.warning("Retrying resume analysis after a recoverable output error: %s", previous_error)
+
+    retry_prompt = (
         prompt
+        + f"\n\nThe previous response failed with this error: {previous_error}\n"
+        + "Retry once. Return only one valid JSON object with the requested keys. "
+        + "Use a string for summary and arrays of strings for every other field. "
+        + "Do not include markdown, comments, or text outside the JSON object."
     )
+    try:
+        return parse_resume_analysis(generate_resume_json(retry_prompt, max_tokens=6144))
+    except ValueError as retry_error:
+        logger.error("Resume analysis retry failed: %s", retry_error)
+        raise ValueError(
+            "The AI could not produce a valid resume analysis after retrying. "
+            "Try a shorter or clearer resume, then upload again."
+        ) from retry_error
 
-    print("\n" + "=" * 70)
-    print("RESUME ANALYSIS")
-    print("=" * 70)
-    print(response)
 
-    result = parse_json(
-        response
-    )
+def analyze_resume(resume_text: str):
+    if not isinstance(resume_text, str) or not resume_text.strip():
+        raise ValueError("No readable text was found in the resume.")
+    if len(resume_text) > MAX_RESUME_ANALYSIS_CHARS:
+        raise ValueError(
+            "This resume contains too much text to analyze safely. "
+            "Please upload a shorter version (80,000 characters or fewer)."
+        )
 
-    return result
+    chunks = split_resume_text(resume_text)
+    analyses = [_analyze_resume_chunk(chunk) for chunk in chunks]
+    if len(analyses) == 1:
+        return analyses[0]
+
+    merged = {"summary": "", **{field: [] for field in ResumeAnalysis.model_fields if field != "summary"}}
+    summaries = []
+    for analysis in analyses:
+        summary = analysis["summary"].strip()
+        if summary and summary not in summaries:
+            summaries.append(summary)
+        for field in merged:
+            if field == "summary":
+                continue
+            for item in analysis[field]:
+                if item.casefold() not in {existing.casefold() for existing in merged[field]}:
+                    merged[field].append(item)
+    merged["summary"] = " ".join(summaries)
+    return ResumeAnalysis.model_validate(merged).model_dump()
 
 
 # ============================================================
@@ -613,11 +683,11 @@ def analyze_job_match(
     required_programming_languages,
     required_technical_skills,
     preferred_programming_languages=None,
-    preferred_technical_skills=None
+    preferred_technical_skills=None,
+    job_title="",
 ):
     """
-    Use the LLM to semantically compare candidate skills
-    with job requirements and return a structured result.
+    Compute skill coverage deterministically; use the LLM only for advice.
     """
 
     preferred_programming_languages = (
@@ -651,235 +721,346 @@ def analyze_job_match(
         + preferred_technical_skills
     )
 
-    # --------------------------------------------------------
-    # LLM Prompt
-    # --------------------------------------------------------
+    result = compute_skill_match(
+        candidate_skills,
+        required_skills,
+        preferred_skills,
+    )
+    if not result["skill_data_available"]:
+        result["explanation"] = (
+            "This job listing has no required or preferred skills, "
+            "so a match percentage cannot be calculated."
+        )
+        result["improvement_plan"] = []
+        return result
+
+    if not result["missing_skills"]:
+        result["explanation"] = (
+            f"Your resume lists all {len(required_skills)} required skills "
+            "for this job."
+        )
+        result["improvement_plan"] = []
+        return result
+
+    result["explanation"] = (
+        f"Your resume lists {len(result['matched_skills'])} of "
+        f"{len(required_skills)} required skills and "
+        f"{len(result['preferred_matched_skills'])} of "
+        f"{len(preferred_skills)} preferred skills."
+    )
 
     prompt = f"""
-You are an expert AI Job Matching Agent.
+You are a career coach. The skill comparison below has already been computed
+deterministically. Do not change the score or skill lists, and do not infer
+skills outside the supplied data.
 
-Compare the candidate's skills with the job requirements.
+Job title: {job_title}
+Required skills matched: {result["matched_skills"]}
+Required skills missing: {result["missing_skills"]}
+Preferred skills matched: {result["preferred_matched_skills"]}
+Preferred skills missing: {result["missing_preferred_skills"]}
+Computed match percentage: {result["match_score"]}
 
-Use ONLY the information provided below.
-Do NOT invent skills.
-
-Candidate skills:
-{candidate_skills}
-
-Required job skills:
-{required_skills}
-
-Preferred job skills:
-{preferred_skills}
-
-Your tasks:
-
-1. Identify which required skills the candidate has.
-
-2. Identify which required skills are missing.
-
-3. Identify which preferred skills the candidate has.
-
-4. Understand obvious skill variations and synonyms.
-
-Examples:
-- ML = Machine Learning
-- DL = Deep Learning
-- NLP = Natural Language Processing
-- machine-learning = Machine Learning
-- machine_learning = Machine Learning
-- deep-learning = Deep Learning
-- deep_learning = Deep Learning
-- Fast API = FastAPI
-
-5. Do NOT make automatic assumptions.
-
-Examples:
-- Python does NOT mean Django.
-- Python does NOT mean FastAPI.
-- GitHub does NOT automatically mean Git.
-- Machine Learning does NOT automatically mean Deep Learning.
-- TensorFlow does NOT automatically mean Python.
-
-6. Calculate match_score from 0 to 100.
-
-Use this principle:
-
-Required skills are the main factor.
-Preferred skills are a secondary factor.
-
-Required skill coverage:
-
-matched required skills / total required skills * 100
-
-Preferred skills may increase the final score,
-but they must have less influence than required skills.
-
-The score must be consistent with the matched
-and missing skills.
-
-7. suitability:
-
-Return "Suitable" when the candidate satisfies
-most of the required skills.
-
-Otherwise return "Needs development".
-
-8. improvement_plan:
-
-For every missing required skill, provide
-one practical improvement action.
-
-9. explanation:
-
-Give a short explanation that is consistent with
-the returned score and matching results.
-
-Return ONLY valid JSON.
-
-Return exactly this structure:
-
+Return JSON with:
 {{
-    "match_score": 0,
-    "is_suitable": false,
-    "suitability": "Needs development",
-    "matched_skills": [],
-    "missing_skills": [],
-    "preferred_matched_skills": [],
-    "improvement_plan": [],
-    "explanation": ""
+    "explanation": "A short, clear explanation of the computed result.",
+    "improvement_plan": [
+        {{"skill": "one exact missing required skill", "action": "a specific, practical next step"}}
+    ]
 }}
+
+Give 3 to 5 concise, specific actions based on the missing required skills.
+Each action must name a supplied missing skill and describe something the
+candidate can do. Do not repeat generic advice. Return JSON only.
 """
 
     try:
-        response = generate_text(prompt)
-
-        result = parse_json(response)
-
-        # ----------------------------------------------------
-        # Validate basic structure
-        # ----------------------------------------------------
-
-        score = result.get("match_score", 0)
-
-        try:
-            score = float(score)
-        except (TypeError, ValueError):
-            score = 0
-
-        score = max(0, min(100, score))
-
-        matched_skills = result.get("matched_skills", [])
-        if not isinstance(matched_skills, list):
-            matched_skills = []
-
-        missing_skills = result.get("missing_skills", [])
-        if not isinstance(missing_skills, list):
-            missing_skills = []
-
-        preferred_matched_skills = result.get(
-            "preferred_matched_skills",
-            []
+        response, _ = generate_text_with_provider(
+            prompt,
+            json_mode=True,
+            max_tokens=1200,
         )
+        advice = parse_json(response)
+        if not isinstance(advice, dict):
+            raise ValueError("Job match advice must be a JSON object.")
 
-        if not isinstance(preferred_matched_skills, list):
-            preferred_matched_skills = []
+        explanation = advice.get("explanation")
+        if isinstance(explanation, str) and explanation.strip():
+            result["explanation"] = explanation.strip()
 
-        improvement_plan = result.get(
-            "improvement_plan",
-            []
-        )
-
-        if not isinstance(improvement_plan, list):
-            improvement_plan = []
-
-        explanation = result.get("explanation", "")
-
-        if not isinstance(explanation, str):
-            explanation = ""
-
-        suitability = result.get(
-            "suitability",
-            "Suitable" if result.get("is_suitable") else "Needs development"
-        )
-
-        if suitability not in [
-            "Suitable",
-            "Needs development"
-        ]:
-            suitability = "Needs development"
-
-        is_suitable = suitability == "Suitable"
-
-        return {
-            "match_score": round(score, 2),
-            "is_suitable": is_suitable,
-            "suitability": suitability,
-            "matched_skills": matched_skills,
-            "missing_skills": missing_skills,
-            "preferred_matched_skills": preferred_matched_skills,
-            "improvement_plan": improvement_plan,
-            "explanation": explanation
+        allowed_missing = {
+            normalize_skill_key(skill): skill
+            for skill in result["missing_skills"]
         }
+        plan = []
+        raw_plan = advice.get("improvement_plan", [])
+        if isinstance(raw_plan, list):
+            for item in raw_plan:
+                if not isinstance(item, dict):
+                    continue
+                skill = item.get("skill")
+                action = item.get("action")
+                canonical = normalize_skill_key(skill)
+                if (
+                    canonical in allowed_missing
+                    and isinstance(action, str)
+                    and len(action.strip()) >= 20
+                ):
+                    display_skill = allowed_missing[canonical]
+                    action_text = action.strip()
+                    action_key = re.sub(
+                        r"[\W_]+", " ", action_text.casefold()
+                    ).strip()
+                    skill_key = re.sub(
+                        r"[\W_]+", " ", display_skill.casefold()
+                    ).strip()
+                    action_verbs = (
+                        "build", "create", "complete", "practice", "implement",
+                        "test", "publish", "deploy", "measure", "document",
+                        "apply", "use", "design", "write",
+                    )
+                    if (
+                        skill_key not in action_key
+                        and not (skill_terms(display_skill) & skill_terms(action_text))
+                    ):
+                        continue
+                    if not any(
+                        re.search(rf"\b{verb}\w*\b", action_key)
+                        for verb in action_verbs
+                    ):
+                        continue
+                    if display_skill.casefold() not in action_text.casefold():
+                        action_text = f"{display_skill}: {action_text}"
+                    plan.append(action_text)
+                if len(plan) == 5:
+                    break
 
+        if not 3 <= len(plan) <= 5:
+            plan = build_skill_improvement_plan(result["missing_skills"])
+        result["improvement_plan"] = plan
     except Exception as error:
-        print(f"Job Matching Agent failed: {error}")
+        logger.warning(
+            "Job match advice unavailable; using computed results: error_type=%s",
+            type(error).__name__,
+        )
+        result["improvement_plan"] = build_skill_improvement_plan(
+            result["missing_skills"]
+        )
+        result["explanation"] = (
+            f"Your resume lists {len(result['matched_skills'])} of "
+            f"{len(required_skills)} required skills and "
+            f"{len(result['preferred_matched_skills'])} of "
+            f"{len(preferred_skills)} preferred skills. "
+            "The percentage is computed from those lists."
+        )
 
-        return {
-            "match_score": 0,
-            "is_suitable": False,
-            "suitability": "Needs development",
-            "matched_skills": [],
-            "missing_skills": required_skills,
-            "preferred_matched_skills": [],
-            "improvement_plan": [
-                f"Build practical experience with {skill}."
-                for skill in required_skills
-            ],
-            "explanation": (
-                "The job matching agent could not complete "
-                "the analysis."
-            )
-        }
+    return result
+
+
+def normalize_skill_key(skill):
+    if not isinstance(skill, str):
+        return ""
+    key = re.sub(r"[\W_]+", " ", skill.casefold()).strip()
+    return "|".join(sorted(skill_terms(key)))
+
+
+def skill_terms(skill):
+    key = re.sub(r"[\W_]+", " ", str(skill).casefold()).strip()
+    aliases = {
+        "machine learning": ("machine learning", "ml"),
+        "deep learning": ("deep learning", "dl"),
+        "scikit learn": ("scikit learn", "sklearn"),
+        "pytorch": ("pytorch", "torch"),
+        "tensorflow": ("tensorflow",),
+        "python": ("python",),
+        "sql": ("sql",),
+        "git": ("git",),
+        "version control": ("version control",),
+        "docker": ("docker",),
+        "mlops": ("mlops",),
+        "natural language processing": ("natural language processing", "nlp"),
+        "computer vision": ("computer vision",),
+        "fastapi": ("fastapi", "fast api"),
+        "cloud platforms": ("cloud platform", "cloud platforms"),
+        "model evaluation metrics": (
+            "model evaluation metrics",
+            "evaluation metrics",
+        ),
+        "database": ("database", "databases"),
+    }
+    found = set()
+    for canonical, variants in aliases.items():
+        if any(
+            re.search(rf"(?<!\w){re.escape(variant)}(?!\w)", key)
+            for variant in variants
+        ):
+            found.add(canonical)
+
+    if found:
+        return found
+
+    key = re.sub(
+        r"^(?:strong|good|solid|excellent)\s+",
+        "",
+        key,
+    )
+    key = re.sub(
+        r"^(?:(?:experience|knowledge|familiarity|understanding|proficiency)"
+        r"\s+(?:with|of|in)\s+)",
+        "",
+        key,
+    )
+    key = re.sub(r"\s+(?:programming\s+)?skills?$", "", key)
+    key = re.sub(r"\s+", " ", key).strip()
+    return {key} if key else set()
+
+
+def unique_skills(skills):
+    if isinstance(skills, str):
+        skills = [skills]
+    if not isinstance(skills, (list, tuple, set)):
+        return []
+
+    result = []
+    seen = set()
+    for skill in skills:
+        if not isinstance(skill, str):
+            continue
+        label = skill.strip()
+        key = normalize_skill_key(label)
+        if label and key and key not in seen:
+            result.append(label)
+            seen.add(key)
+    return result
+
+
+def compute_skill_match(candidate_skills, required_skills, preferred_skills):
+    candidates = unique_skills(candidate_skills)
+    required = unique_skills(required_skills)
+    preferred = unique_skills(preferred_skills)
+    candidate_terms = set()
+    for skill in candidates:
+        candidate_terms.update(skill_terms(skill))
+
+    def requirement_is_matched(skill):
+        normalized_text = re.sub(r"[\W_]+", " ", skill.casefold())
+        conjunctions = re.split(r"\band\b", normalized_text)
+        for conjunction in conjunctions:
+            alternatives = re.split(r"\bor\b", conjunction)
+            if not any(
+                bool(terms := skill_terms(alternative))
+                and terms <= candidate_terms
+                for alternative in alternatives
+            ):
+                return False
+        return bool(conjunctions)
+
+    matched = [
+        skill for skill in required
+        if requirement_is_matched(skill)
+    ]
+    missing = [
+        skill for skill in required
+        if not requirement_is_matched(skill)
+    ]
+    preferred_matched = [
+        skill for skill in preferred
+        if requirement_is_matched(skill)
+    ]
+    preferred_missing = [
+        skill for skill in preferred
+        if not requirement_is_matched(skill)
+    ]
+
+    required_coverage = len(matched) / len(required) if required else None
+    preferred_coverage = (
+        len(preferred_matched) / len(preferred)
+        if preferred else None
+    )
+    if required_coverage is not None and preferred_coverage is not None:
+        score = 80 * required_coverage + 20 * preferred_coverage
+        score_label = "Weighted skill match"
+    elif required_coverage is not None:
+        score = 100 * required_coverage
+        score_label = "Required skill match"
+    elif preferred_coverage is not None:
+        score = 100 * preferred_coverage
+        score_label = "Preferred skill coverage"
+    else:
+        score = None
+        score_label = ""
+
+    has_required = bool(required)
+    is_suitable = has_required and required_coverage >= 0.6
+    if not required and not preferred:
+        suitability = "No job skills specified"
+    elif not required:
+        suitability = "Preferred skills only"
+    else:
+        suitability = "Suitable" if is_suitable else "Needs development"
+
+    return {
+        "skill_data_available": bool(required or preferred),
+        "match_score": round(score * 100) / 100 if score is not None else None,
+        "score_label": score_label,
+        "is_suitable": is_suitable,
+        "suitability": suitability,
+        "matched_skills": matched,
+        "missing_skills": missing,
+        "preferred_matched_skills": preferred_matched,
+        "missing_preferred_skills": preferred_missing,
+    }
+
+
+def build_skill_improvement_plan(missing_skills):
+    templates = [
+        "Complete a focused exercise using {skill} and save the working result.",
+        "Build a small portfolio project with {skill}; document the use case and outcome.",
+        "Add a tested {skill} example to your portfolio and describe your own contribution.",
+    ]
+    plan = []
+    for index, skill in enumerate(unique_skills(missing_skills)[:5]):
+        plan.append(templates[index % len(templates)].format(skill=skill))
+    template_index = 0
+    while plan and len(plan) < 3:
+        skill = unique_skills(missing_skills)[0]
+        plan.append(templates[template_index + 1].format(skill=skill))
+        template_index += 1
+    return plan[:5]
 
 
 # ============================================================
 # RAG Configuration
 # ============================================================
 
-BASE_DIR = Path(
-    __file__
-).resolve().parent
-
-KNOWLEDGE_BASE_DIR = (
-    BASE_DIR / "knowledge_base"
-)
-
-CHROMA_DIR = (
-    BASE_DIR / "chroma_db"
-)
+PROJECT_DIR = BASE_DIR.parent
+KNOWLEDGE_BASE_DIR = PROJECT_DIR / "knowledge_base"
+CHROMA_DIR = PROJECT_DIR / "chroma_db"
 
 
 # ============================================================
 # ChromaDB
 # ============================================================
 
-chroma_client = chromadb.PersistentClient(
-    path=str(CHROMA_DIR)
-)
-
-collection = chroma_client.get_or_create_collection(
-    name="career_knowledge"
-)
+_chroma_client = None
+_collection = None
+_embedding_model = None
 
 
-# ============================================================
-# Embedding Model
-# ============================================================
+def _get_collection():
+    global _chroma_client, _collection
+    if _collection is None:
+        CHROMA_DIR.mkdir(parents=True, exist_ok=True)
+        _chroma_client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+        _collection = _chroma_client.get_or_create_collection(name="career_knowledge")
+    return _collection
 
-embedding_model = SentenceTransformer(
-    EMBEDDING_MODEL
-)
+
+def _get_embedding_model():
+    global _embedding_model
+    if _embedding_model is None:
+        _embedding_model = SentenceTransformer(EMBEDDING_MODEL)
+    return _embedding_model
 
 
 # ============================================================
@@ -934,12 +1115,12 @@ def initialize_knowledge_base():
     if not documents:
         return
 
-    embeddings = embedding_model.encode(
+    embeddings = _get_embedding_model().encode(
         documents,
         normalize_embeddings=True
     )
 
-    collection.upsert(
+    _get_collection().upsert(
         ids=ids,
         documents=documents,
         metadatas=metadatas,
@@ -956,13 +1137,15 @@ def retrieve_knowledge(
     top_k: int = 5
 ):
 
+    collection = _get_collection()
     if collection.count() == 0:
         initialize_knowledge_base()
+        collection = _get_collection()
 
     if collection.count() == 0:
         return []
 
-    query_embedding = embedding_model.encode(
+    query_embedding = _get_embedding_model().encode(
         [query],
         normalize_embeddings=True
     )[0]
@@ -971,7 +1154,7 @@ def retrieve_knowledge(
         query_embeddings=[
             query_embedding.tolist()
         ],
-        n_results=top_k
+        n_results=min(max(1, top_k), collection.count())
     )
 
     return result.get(
@@ -990,26 +1173,27 @@ def generate_rag_career_advice(
     soft_skills,
     strengths,
     weaknesses,
-    missing_skills
+    missing_skills,
+    job_title="",
+    matched_required_skills=None,
+    missing_preferred_skills=None,
+    matched_preferred_skills=None,
 ):
 
+    matched_required_skills = unique_skills(matched_required_skills or [])
+    missing_skills = unique_skills(missing_skills or [])
+    missing_preferred_skills = unique_skills(missing_preferred_skills or [])
+    matched_preferred_skills = unique_skills(matched_preferred_skills or [])
+    allowed_gaps = unique_skills(missing_skills + missing_preferred_skills)
+
     query = f"""
-Career advice for a candidate with:
+Career learning plan for {job_title or "a career transition"}.
 
 Technical Skills:
 {technical_skills}
 
-Soft Skills:
-{soft_skills}
-
-Strengths:
-{strengths}
-
-Weaknesses:
-{weaknesses}
-
-Missing Skills:
-{missing_skills}
+Computed missing required skills: {missing_skills}
+Computed missing preferred skills: {missing_preferred_skills}
 """
 
     knowledge = retrieve_knowledge(
@@ -1018,64 +1202,240 @@ Missing Skills:
     )
 
     context = "\n\n".join(
-        knowledge
+        item for item in knowledge if isinstance(item, str)
     )
 
     prompt = f"""
-You are a Career Advisor.
+You are a practical career advisor. The skill gaps below were computed by
+Python from the resume skills and the selected job. Do not recalculate,
+change, or add skill gaps.
 
-Use the following Knowledge Base information
-to provide career advice.
+Target job: {job_title or "Not selected"}
+Matched required skills: {matched_required_skills}
+Missing required skills: {missing_skills}
+Matched preferred skills: {matched_preferred_skills}
+Missing preferred skills: {missing_preferred_skills}
+Other resume evidence is provided only for context. Do not infer skills that
+are absent from the computed lists.
 
-Do not invent certifications, resources,
-or roadmaps outside the provided knowledge.
-
-Knowledge Base:
-
+Knowledge base:
 {context}
 
-Candidate Resume:
+Resume context:
+{resume_text[:12000]}
 
-{resume_text}
+Technical skills: {technical_skills}
+Soft skills: {soft_skills}
+Strengths: {strengths}
+Weaknesses: {weaknesses}
 
-Technical Skills:
-
-{technical_skills}
-
-Soft Skills:
-
-{soft_skills}
-
-Strengths:
-
-{strengths}
-
-Weaknesses:
-
-{weaknesses}
-
-Missing Skills:
-
-{missing_skills}
-
-Return ONLY valid JSON:
-
+Return one JSON object with exactly these fields and types:
 {{
-    "skills_to_learn": [],
-    "resume_improvements": [],
-    "certifications": [],
-    "learning_roadmap": [],
-    "career_advice": ""
+    "career_advice": "Short, friendly summary.",
+    "priority_gaps": [
+        {{"skill": "exact skill from missing lists", "why_it_matters": "job-grounded reason", "how_to_learn": "specific action"}}
+    ],
+    "roadmap": [
+        {{"skill": "exact skill from missing lists", "step": "one ordered action", "timeframe": "for example Week 1"}}
+    ],
+    "certifications": [
+        {{"name": "a certification name stated in the knowledge base", "provider": "provider stated in the knowledge base", "link": "exact URL copied from the knowledge base or empty string", "search_keywords": ""}}
+    ],
+    "learning_resources": [
+        {{"name": "a resource name stated in the knowledge base", "provider": "provider stated in the knowledge base or empty string", "link": "exact URL copied from the knowledge base or empty string", "search_keywords": "keywords if no verified URL exists"}}
+    ],
+    "resume_improvements": []
 }}
+
+Include only recommendations grounded in the knowledge base. Never invent
+certification names, providers, or URLs. A link must be copied exactly from
+the knowledge base; otherwise leave it empty and provide search keywords.
+Priority gaps and roadmap steps must refer only to the computed missing skills.
+Return JSON only.
 """
 
-    response = generate_text(
-        prompt
+    fallback = build_career_advice_fallback(
+        job_title,
+        missing_skills,
+        missing_preferred_skills,
     )
 
-    return parse_json(
-        response
+    try:
+        response, _ = generate_text_with_provider(
+            prompt,
+            json_mode=True,
+            max_tokens=4096,
+        )
+        parsed = parse_json(response)
+        analysis = CareerAdviceAnalysis.model_validate(parsed)
+        result = analysis.model_dump()
+
+        gap_labels = {
+            normalize_skill_key(skill): skill
+            for skill in allowed_gaps
+        }
+        validated_gaps = []
+        for gap in result["priority_gaps"]:
+            canonical = normalize_skill_key(gap["skill"])
+            if canonical not in gap_labels:
+                continue
+            gap["skill"] = gap_labels[canonical]
+            if not gap["why_it_matters"].strip() or not gap["how_to_learn"].strip():
+                continue
+            validated_gaps.append(gap)
+        validated_gap_keys = {
+            normalize_skill_key(gap["skill"])
+            for gap in validated_gaps
+        }
+        for gap in fallback["priority_gaps"]:
+            canonical = normalize_skill_key(gap["skill"])
+            if canonical not in validated_gap_keys:
+                validated_gaps.append(gap)
+                validated_gap_keys.add(canonical)
+        result["priority_gaps"] = validated_gaps
+
+        allowed_gap_keys = {normalize_skill_key(skill) for skill in allowed_gaps}
+        validated_roadmap = []
+        for step in result["roadmap"]:
+            canonical = normalize_skill_key(step["skill"])
+            if (
+                canonical in allowed_gap_keys
+                and step["step"].strip()
+                and step["timeframe"].strip()
+            ):
+                step["skill"] = gap_labels[canonical]
+                validated_roadmap.append(step)
+        roadmap_gap_keys = {
+            normalize_skill_key(step["skill"])
+            for step in validated_roadmap
+        }
+        validated_roadmap.extend(
+            step for step in fallback["roadmap"]
+            if normalize_skill_key(step["skill"]) not in roadmap_gap_keys
+        )
+        result["roadmap"] = validated_roadmap
+
+        known_urls = {
+            url.rstrip(".,;)")
+            for url in re.findall(r"https?://[^\s<>\"']+", context)
+        }
+
+        def validate_recommendations(recommendations):
+            validated = []
+            for recommendation in recommendations:
+                name = recommendation["name"].strip()
+                if not name or name.casefold() not in context.casefold():
+                    continue
+                recommendation["provider"] = (
+                    recommendation["provider"]
+                    if recommendation["provider"].casefold() in context.casefold()
+                    else ""
+                )
+                if recommendation["link"] not in known_urls:
+                    recommendation["link"] = ""
+                if (
+                    not recommendation["link"]
+                    and not recommendation["search_keywords"].strip()
+                ):
+                    recommendation["search_keywords"] = (
+                        f"{name} {job_title or 'learning resource'}"
+                    ).strip()
+                validated.append(recommendation)
+            return validated
+
+        result["certifications"] = validate_recommendations(
+            result["certifications"]
+        )
+        result["learning_resources"] = validate_recommendations(
+            result["learning_resources"]
+        )
+        result["ai_fallback"] = False
+        result["message"] = ""
+        if not result["career_advice"].strip():
+            result["career_advice"] = fallback["career_advice"]
+        result["skills_to_learn"] = [
+            gap["skill"] for gap in result["priority_gaps"]
+        ]
+        result["learning_roadmap"] = result.pop("roadmap")
+        return result
+    except Exception as error:
+        logger.warning(
+            "Career-advice generation unavailable; using computed gaps: error_type=%s",
+            type(error).__name__,
+        )
+        fallback["ai_fallback"] = True
+        fallback["message"] = (
+            "AI recommendations are temporarily unavailable. "
+            "This starter plan is based on your computed skill gaps. "
+            "You can retry for more tailored advice."
+        )
+        fallback["skills_to_learn"] = [
+            gap["skill"] for gap in fallback["priority_gaps"]
+        ]
+        fallback["learning_roadmap"] = fallback.pop("roadmap")
+        return fallback
+
+
+def build_career_advice_fallback(job_title, missing_required, missing_preferred):
+    priority_gaps = []
+    for skill in unique_skills(missing_required):
+        priority_gaps.append({
+            "skill": skill,
+            "why_it_matters": (
+                f"{skill} is listed as a required skill for {job_title or 'the target job'}, "
+                "but it is not listed among the resume skills."
+            ),
+            "how_to_learn": (
+                f"Complete a focused {skill} exercise, then build a small project "
+                "that demonstrates the result."
+            ),
+        })
+    for skill in unique_skills(missing_preferred):
+        priority_gaps.append({
+            "skill": skill,
+            "why_it_matters": (
+                f"{skill} is listed as a preferred skill for {job_title or 'the target job'}."
+            ),
+            "how_to_learn": (
+                f"Try {skill} in a short practical exercise and document what you learn."
+            ),
+        })
+
+    roadmap = []
+    for skill in unique_skills(missing_required + missing_preferred):
+        roadmap.extend([
+            {
+                "skill": skill,
+                "timeframe": "Week 1",
+                "step": f"Learn the core concepts of {skill} and complete guided exercises.",
+            },
+            {
+                "skill": skill,
+                "timeframe": "Week 2",
+                "step": f"Build and test a small project that uses {skill}.",
+            },
+            {
+                "skill": skill,
+                "timeframe": "Week 3",
+                "step": f"Document the {skill} project and add its outcome to your resume.",
+            },
+        ])
+
+    advice = (
+        f"Start with {len(unique_skills(missing_required))} required and "
+        f"{len(unique_skills(missing_preferred))} preferred skill gaps for "
+        f"{job_title or 'your selected job'}."
+        if priority_gaps
+        else "No skill gaps were identified from the selected job requirements."
     )
+    return {
+        "career_advice": advice,
+        "priority_gaps": priority_gaps,
+        "roadmap": roadmap,
+        "certifications": [],
+        "learning_resources": [],
+        "resume_improvements": [],
+    }
 
 
 # ============================================================
@@ -1132,10 +1492,12 @@ class JobMatchingAgent:
     ):
 
         return analyze_job_match(
-            programming_languages=programming_languages,
-            technical_skills=technical_skills,
-            required_skills=required_skills,
-            preferred_skills=preferred_skills
+            resume_programming_languages=programming_languages,
+            resume_technical_skills=technical_skills,
+            required_programming_languages=required_skills,
+            required_technical_skills=[],
+            preferred_programming_languages=preferred_skills,
+            preferred_technical_skills=[],
         )
 
 

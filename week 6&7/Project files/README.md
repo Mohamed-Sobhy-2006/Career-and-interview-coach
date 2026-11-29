@@ -1,8 +1,8 @@
-# 🚀 AI Resume Analyzer
-### 🤖 AI-Powered Resume Analysis, Job Matching & RAG-Based Career Advisor
+# 🚀 Career & Interview Coach
+### 🤖 Persona-aware career coaching, resume analysis, job matching & RAG
 
 <p align="center">
-  An intelligent career assistance platform that analyzes resumes, matches candidates with job opportunities, and provides personalized career guidance using Large Language Models and Retrieval-Augmented Generation (RAG).
+  An accessible career assistant that adapts to a user's needs while supporting resume analysis, interview practice, job matching, and career guidance.
 </p>
 
 ---
@@ -45,9 +45,10 @@ The platform consists of three main AI components:
 - Identify matched and missing required skills.
 - Evaluate preferred skill compatibility.
 - Calculate a job match score.
+- Calculate the score deterministically in Python, weighting required skills more heavily than preferred skills; omit the score when a job has no listed skills.
+- Normalize common aliases such as `sklearn`/`scikit-learn`, `torch`/`pytorch`, and `ML`/`machine learning`.
 - Generate explanations for matching results.
-- Provide improvement plans for missing skills.
-- Apply skill normalization to handle naming variations.
+- Provide 3–5 actionable improvement steps grounded in the computed missing skills.
 
 ### 🧠 4. RAG-Based Career Advisor
 - Retrieve relevant information from a dedicated career knowledge base.
@@ -56,6 +57,7 @@ The platform consists of three main AI components:
 - Provide personalized learning recommendations.
 - Suggest relevant certifications and learning resources.
 - Generate career roadmaps and resume improvement advice.
+- Compare resume skills directly with the selected target job and produce a structured, ordered learning plan from the computed gaps.
 - Ground recommendations in retrieved knowledge instead of relying only on general LLM knowledge.
 
 ### ⚙️ 5. Backend & Data Management
@@ -65,6 +67,20 @@ The platform consists of three main AI components:
 - Persistent application data using SQLite.
 - Configurable AI providers.
 - Structured JSON responses for frontend integration.
+
+### 🎭 6. Automatic coaching modes
+- Combines Python writing/request features with a JSON-mode LLM classifier, then smooths persona scores per session with an exponential moving average and hysteresis.
+- Uses signals from the recent conversation (brevity, sentence structure, specificity, technical detail, interview practice, rubric control, appeals, and reported results); names and demographic attributes are explicitly excluded.
+- Shows the style reason and confidence, with a collapsed signal detail. A manual style override stays active until the user resets to automatic detection.
+- Routes each message to a specific task (CV line, summary/review, interview, rubric, career advice, small talk, or clarification).
+- Lets the user choose an active uploaded resume; coach replies show the file source and verified text evidence.
+- Verifies summary/review quotations against extracted resume lines, including conservative fuzzy matching; unverified quotes are dropped and only one relevant notice is shown when no line can be verified.
+- Builds the “Why this answer?” panel from structured source, evidence, scoring, reason, and limits fields so non-scored replies do not mention a rubric.
+- Keeps the last eight chat messages and the resume choice per account/session in the browser for follow-ups.
+- Produces a copyable, evidence-grounded rewrite for a supplied CV line and does not score a request when its text is missing.
+- Starts with simple help when intent is unclear and asks one brief clarifying question.
+- Supports one-question-at-a-time interview practice and an editable, weighted rubric with contestable feedback.
+- Uses a centered, responsive chat column with a fixed composer, scrollable mobile suggestion row, accessible reply feedback, and an optional disclosure.
 
 ---
 
@@ -95,7 +111,7 @@ flowchart TD
     L --> M["ChromaDB"]
     M --> J
 
-    I --> N["Gemini / Hugging Face"]
+    I --> N["Groq / Hugging Face fallback / optional Gemini"]
 
     E --> O["SQLite Database"]
     E --> P["Resume File Storage"]
@@ -190,7 +206,7 @@ The knowledge base contains resources covering:
 | 🎨 Frontend | HTML, CSS, JavaScript |
 | 🗄️ Database | SQLite |
 | 🔎 Vector Database | ChromaDB |
-| 🧠 LLM Providers | Google Gemini, Hugging Face |
+| 🧠 LLM Providers | Groq (default), Hugging Face fallback, optional Google Gemini |
 | 🔢 Embeddings | Sentence Transformers |
 | 📦 RAG & Text Processing | LangChain Text Splitters |
 | 📄 PDF Processing | pypdf |
@@ -271,85 +287,47 @@ ai-resume-analyzer/
 
 ### 📋 Prerequisites
 
-- Python installed.
-- Git installed.
-- Google Gemini API key or Hugging Face access token.
-- Docker and Docker Compose (optional).
+- Python 3.11 or newer and Git.
+- A Groq API key. Configure a Hugging Face token as the fallback.
+- Docker and Docker Compose v2 for the container setup (optional).
 
-### 1️⃣ Clone the Repository
-
-```bash
-git clone <YOUR_REPOSITORY_URL>
-cd ai-resume-analyzer
-```
-
-### 2️⃣ Create a Virtual Environment
-
-```bash
-python -m venv .venv
-```
-
-Activate it:
-
-**Windows PowerShell:**
+The project lives in `week 6&7/Project files/`. Run these commands in Windows PowerShell from the repository root:
 
 ```powershell
-.venv\Scripts\Activate.ps1
+Set-Location "week 6&7\Project files"
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-**Linux / macOS:**
+Add your provider credentials to `.env`. Groq is the default (`llama-3.3-70b-versatile`), with Hugging Face as fallback. Gemini remains available by setting `LLM_PROVIDER=gemini`. Never commit `.env` or paste credentials into chat or logs. The local `BAAI/bge-base-en-v1.5` embedding model downloads on the first RAG request.
 
-```bash
-source .venv/bin/activate
+Start the backend from the project directory:
+
+```powershell
+python -m uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-### 3️⃣ Install Dependencies
+In a second terminal, serve the frontend:
 
-```bash
-pip install -r requirements.txt
+```powershell
+Set-Location "week 6&7\Project files"
+python -m http.server 5500 --directory frontend
 ```
 
-### 4️⃣ Configure Environment Variables
+Open `http://127.0.0.1:5500`. The API and interactive docs are at `http://127.0.0.1:8000` and `http://127.0.0.1:8000/docs`.
 
-Create a `.env` file based on `.env.example`.
+#### Docker Compose
 
-Example configuration:
+Create `.env` from `.env.example` if it does not already exist, then run:
 
-```env
-LLM_PROVIDER=gemini
-
-GEMINI_API_KEY=your_gemini_api_key
-GEMINI_MODEL=gemini-2.0-flash
-
-HF_TOKEN=your_huggingface_token
-HF_MODEL=Qwen/Qwen3-0.6B
-
-EMBEDDING_MODEL=BAAI/bge-base-en-v1.5
+```powershell
+Set-Location "week 6&7\Project files"
+docker compose up --build
 ```
 
-Choose the desired LLM provider through `LLM_PROVIDER` and configure its corresponding credentials.
-
-> ⚠️ **Important:** Never commit API keys, access tokens, or other sensitive credentials to GitHub.
-
-### 5️⃣ Run the Backend
-
-```bash
-uvicorn backend.main:app --reload
-```
-
-The API will be available at:
-
-```text
-http://127.0.0.1:8000
-```
-
-Interactive API documentation:
-
-```text
-http://127.0.0.1:8000/docs
-```
-
-> If your FastAPI application instance or module path uses a different name, adjust the Uvicorn command accordingly.
+Open the frontend at `http://localhost:5500`; backend docs are at `http://localhost:8000/docs`. SQLite and Chroma data use persistent Docker volumes; local database files are not copied into or overwritten by the image.
 
 ---
 
@@ -360,6 +338,7 @@ The backend exposes the following core API capabilities:
 | Method | Endpoint | Description |
 |---|---|---|
 | GET | `/` | API welcome endpoint. |
+| POST | `/llm/test` | Send a short AI provider check for a registered account. |
 | POST | `/register` | Register a new user. |
 | POST | `/login` | Authenticate a user. |
 | POST | `/resume/upload` | Upload and analyze a resume. |
@@ -370,6 +349,12 @@ The backend exposes the following core API capabilities:
 | GET | `/jobs/{job_id}` | Retrieve a specific job. |
 | PUT | `/jobs/{job_id}` | Update a job and rerun its analysis. |
 | POST | `/jobs/{job_id}/match` | Match a resume against a job. |
+| GET | `/coach/session/{session_id}` | Retrieve a session's detected mode and rubric settings. |
+| POST | `/coach/chat` | Chat with the persona-adaptive career coach. |
+| POST | `/coach/mode` | Override the detected coaching mode. |
+| POST | `/coach/rubric` | Save advanced rubric weights (must total 100). |
+| POST | `/coach/feedback` | Rate an AI reply. |
+| POST | `/coach/challenge` | Contest unsupported or incorrect feedback. |
 
 ---
 
@@ -383,12 +368,24 @@ tests/
 └── test_coach.py
 ```
 
-Additional test execution support is available through:
+Run the offline, stubbed tests from the project directory:
 
-```text
-test.py
-backend/run_testset.py
+```powershell
+python -m pytest -q
+python test.py
 ```
+
+`backend/run_testset.py` is an optional live-server evaluation and calls the configured model.
+
+#### Manual persona checklist
+
+- **Resume context:** Upload two synthetic resumes with distinct projects. Select each in Career Coach, ask “Summarize my CV,” and verify the source filename and quote change. Select “None / paste text instead” and confirm the coach asks for text or upload.
+- **Mariam:** Ask, “Please make one quick fix to this CV bullet: ‘Helped with reports.’” Confirm a simple, copyable rewrite, one next step, and a rating only for the supplied line. Then ask “Fix one line for me” without a line and confirm it asks for the missing text without a rating.
+- **Daniel:** Ask, “Start a mock interview.” Answer the first question; confirm one answer at a time, one strength/tip, and an increasing progress count.
+- **Aiko:** Ask, “Show the rubric weights and explain the scoring.” Open **More options**, change weights to total 100, submit feedback, then contest it and confirm a re-evaluation using the reason and edited weights.
+- **Style stability:** Send a short CV-edit request, then an unrelated one-off mention of “weights”; confirm the detected style stays stable. Follow with an explicit request to edit rubric weights and contest feedback; confirm the style adapts. Use **Not me? Change mode** to select a mode, then **Reset to detected style** to resume detection.
+- **Responsive layout:** Check the coach at 360px and desktop width. Confirm only the composer is fixed, the page has no horizontal scroll, the suggestion row can scroll on mobile, and the style detail is collapsed by default.
+- **Provider check:** Sign in with the test account and select **Test AI connection** on Overview. The result names the provider that answered and indicates when a fallback was used; each check sends one short request.
 
 ---
 
@@ -396,24 +393,25 @@ backend/run_testset.py
 
 | Variable | Purpose |
 |---|---|
-| `LLM_PROVIDER` | Selects the active LLM provider. |
-| `GEMINI_API_KEY` | Google Gemini API key. |
-| `GEMINI_MODEL` | Gemini model configuration. |
-| `HF_TOKEN` | Hugging Face access token. |
-| `HF_MODEL` | Hugging Face model configuration. |
-| `EMBEDDING_MODEL` | Sentence Transformer embedding model. |
-
+| `LLM_PROVIDER` | `groq` by default; `huggingface` or optional `gemini` can be selected. |
+| `GROQ_API_KEY` | Groq API key. |
+| `GROQ_MODEL` | Defaults to `llama-3.3-70b-versatile`. |
+| `HF_TOKEN` | Hugging Face fallback token. |
+| `HF_MODEL` | Hugging Face chat model used for fallback. |
+| `GEMINI_API_KEY` | Optional Gemini key when `LLM_PROVIDER=gemini`. |
+| `GEMINI_MODEL` | Optional Gemini model. |
+| `EMBEDDING_MODEL` | Local Sentence Transformer model for RAG. |
 ---
 
 ## 🌟 Key Design Highlights
 
 - 🧩 **Modular Architecture:** Separates frontend, API routes, AI services, and persistence.
 - 🤖 **Specialized AI Agents:** Divides resume analysis, job matching, and career advising into focused components.
-- 🔄 **LLM Provider Flexibility:** Supports both Google Gemini and Hugging Face.
+- 🔄 **LLM Provider Flexibility:** Groq by default, Hugging Face fallback, and optional Gemini.
 - 🧠 **Knowledge-Grounded Generation:** Uses RAG to ground career recommendations in project-specific resources.
 - 📦 **Structured AI Outputs:** Uses structured JSON results for easier integration with the frontend.
 - 🎯 **Skill Normalization:** Handles common variations in skill naming to improve matching consistency.
-- 🛡️ **Fallback Matching:** Includes deterministic matching logic when LLM output is unavailable or invalid.
+- 🛡️ **Consistent Matching:** Calculates scores from validated skill matches instead of trusting an LLM-supplied score.
 - 💾 **Persistent Storage:** Uses SQLite for application records and ChromaDB for vector knowledge.
 
 ---

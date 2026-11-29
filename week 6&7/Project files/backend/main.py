@@ -1,33 +1,61 @@
 from pathlib import Path
 import json
+import logging
+import os
+import sqlite3
+import uuid
 
-from fastapi import (
-    FastAPI,
-    HTTPException,
-    UploadFile,
-    File,
-    Form
-)
-
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 
-from .database import (
-    get_db_connection,
-    init_coach_tables,
-    add_missing_job_columns
-)
-from .models import RegisterRequest, LoginRequest, JobRequest
-from .routes import router as coach_router
+load_dotenv(dotenv_path=Path(__file__).resolve().parent.parent / ".env", override=False)
+
+if __package__:
+    from .database import (
+        add_missing_job_columns,
+        get_db_connection,
+        init_app_tables,
+        init_coach_tables,
+    )
+    from .models import RegisterRequest, LoginRequest, LLMTestRequest, JobRequest
+    from .routes import router as coach_router
+    from .services import (
+        analyze_job,
+        analyze_job_match,
+        analyze_resume,
+        build_career_advice_fallback,
+        compute_skill_match,
+        extract_resume_text,
+        generate_text_with_provider,
+        generate_rag_career_advice,
+        LLM_PROVIDER,
+        MAX_RESUME_ANALYSIS_CHARS,
+    )
+else:
+    from database import (
+        add_missing_job_columns,
+        get_db_connection,
+        init_app_tables,
+        init_coach_tables,
+    )
+    from models import RegisterRequest, LoginRequest, LLMTestRequest, JobRequest
+    from routes import router as coach_router
+    from services import (
+        analyze_job,
+        analyze_job_match,
+        analyze_resume,
+        build_career_advice_fallback,
+        compute_skill_match,
+        extract_resume_text,
+        generate_text_with_provider,
+        generate_rag_career_advice,
+        LLM_PROVIDER,
+        MAX_RESUME_ANALYSIS_CHARS,
+    )
 
 import bcrypt
-
-from .services import (
-    extract_resume_text,
-    analyze_resume,
-    analyze_job,
-    analyze_job_match,
-    generate_rag_career_advice
-)
+from starlette.concurrency import run_in_threadpool
 
 
 # ============================================================
@@ -39,6 +67,7 @@ app = FastAPI(
     description="An AI-powered resume analyzer that provides insights and suggestions for improving resumes.",
     version="1.0.0"
 )
+logger = logging.getLogger(__name__)
 
 
 # ============================================================
@@ -48,29 +77,28 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"]
 )
 
 
 # ============================================================
-# Career & Interview Coach
+# Career & Interview Coach (HAI routes: /coach/*)
 # ============================================================
 
-init_coach_tables()
+init_app_tables()
 add_missing_job_columns()
+init_coach_tables()
 app.include_router(coach_router)
 
 
 # ============================================================
-# Directories
+# Upload Directory
 # ============================================================
 
 BASE_DIR = Path(__file__).resolve().parent
-
 UPLOAD_DIR = BASE_DIR.parent / "uploads"
-
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -108,11 +136,13 @@ PROGRAMMING_LANGUAGES = {
 
 def normalize_json_list(value):
     """
-    Safely convert JSON values into Python lists.
+    Safely convert database JSON fields into a Python list.
     """
 
     if not value:
         return []
+
+    split_legacy_csv = False
 
     if isinstance(value, list):
         items = value
@@ -125,11 +155,11 @@ def normalize_json_list(value):
         try:
             parsed = json.loads(value)
 
+            # Handle double encoded JSON
             if isinstance(parsed, str):
 
                 try:
                     parsed = json.loads(parsed)
-
                 except (json.JSONDecodeError, TypeError):
                     pass
 
@@ -141,6 +171,7 @@ def normalize_json_list(value):
 
         except (json.JSONDecodeError, TypeError):
             items = [value]
+            split_legacy_csv = True
 
     else:
         items = [value]
@@ -152,7 +183,7 @@ def normalize_json_list(value):
         if not isinstance(item, str):
             continue
 
-        parts = item.split(",")
+        parts = item.split(",") if split_legacy_csv else [item]
 
         for part in parts:
 
@@ -164,11 +195,10 @@ def normalize_json_list(value):
     return result
 
 
-# ============================================================
-# Classify Programming Languages
-# ============================================================
-
 def classify_programming_languages(skills):
+    """
+    Separate programming languages from technical skills.
+    """
 
     programming_languages = []
     technical_skills = []
@@ -190,11 +220,28 @@ def classify_programming_languages(skills):
     return programming_languages, technical_skills
 
 
-# ============================================================
-# Parse Job Skills
-# ============================================================
-
 def parse_job_skills(required_skills_text):
+    """
+    Supports:
+
+    {
+        "required": [],
+        "preferred": []
+    }
+
+    and the extended format:
+
+    {
+        "required": [],
+        "preferred": [],
+        "required_programming_languages": [],
+        "required_technical_skills": [],
+        "preferred_programming_languages": [],
+        "preferred_technical_skills": []
+    }
+
+    Also supports old comma-separated strings.
+    """
 
     if not required_skills_text:
         return [], []
@@ -220,11 +267,11 @@ def parse_job_skills(required_skills_text):
 
         data = json.loads(required_skills_text)
 
+        # Handle double JSON encoding
         if isinstance(data, str):
 
             try:
                 data = json.loads(data)
-
             except (json.JSONDecodeError, TypeError):
                 pass
 
@@ -240,32 +287,57 @@ def parse_job_skills(required_skills_text):
                 []
             )
 
+            categories = parse_job_skill_categories(data)
+            required = normalize_json_list(required)
+            preferred = normalize_json_list(preferred)
+            categorized_required = (
+                categories["required_programming_languages"]
+                + categories["required_technical_skills"]
+            )
+            categorized_preferred = (
+                categories["preferred_programming_languages"]
+                + categories["preferred_technical_skills"]
+            )
+
+            def merge_skills(primary, fallback):
+                result = list(primary)
+                seen = {skill.casefold() for skill in result}
+                for skill in fallback:
+                    if skill.casefold() not in seen:
+                        result.append(skill)
+                        seen.add(skill.casefold())
+                return result
+
             return (
-                normalize_json_list(required),
-                normalize_json_list(preferred)
+                merge_skills(required, categorized_required),
+                merge_skills(preferred, categorized_preferred),
             )
 
     except (json.JSONDecodeError, TypeError):
         pass
 
+    # Old comma-separated format
     if isinstance(required_skills_text, str):
 
         return (
-            normalize_json_list(required_skills_text),
+            normalize_json_list(
+                required_skills_text
+            ),
             []
         )
 
     return [], []
 
 
-# ============================================================
-# Parse Job Skill Categories
-# ============================================================
-
 def parse_job_skill_categories(required_skills_text):
+    """
+    Return all job skill categories.
+
+    Works with the new structured JSON and
+    also supports old job records.
+    """
 
     if not required_skills_text:
-
         return {
             "required_programming_languages": [],
             "required_technical_skills": [],
@@ -281,10 +353,8 @@ def parse_job_skill_categories(required_skills_text):
             data = json.loads(data)
 
             if isinstance(data, str):
-
                 try:
                     data = json.loads(data)
-
                 except (json.JSONDecodeError, TypeError):
                     pass
 
@@ -293,6 +363,7 @@ def parse_job_skill_categories(required_skills_text):
 
     if isinstance(data, dict):
 
+        # New structured format
         if any(
             key in data
             for key in [
@@ -302,41 +373,50 @@ def parse_job_skill_categories(required_skills_text):
                 "preferred_technical_skills"
             ]
         ):
+            required_languages = normalize_json_list(
+                data.get("required_programming_languages", [])
+            )
+            required_technical = normalize_json_list(
+                data.get("required_technical_skills", [])
+            )
+            preferred_languages = normalize_json_list(
+                data.get("preferred_programming_languages", [])
+            )
+            preferred_technical = normalize_json_list(
+                data.get("preferred_technical_skills", [])
+            )
+
+            fallback_required_languages, fallback_required_technical = (
+                classify_programming_languages(data.get("required", []))
+            )
+            fallback_preferred_languages, fallback_preferred_technical = (
+                classify_programming_languages(data.get("preferred", []))
+            )
+
+            def merge_skills(primary, fallback):
+                result = list(primary)
+                seen = {skill.casefold() for skill in result}
+                for skill in fallback:
+                    if skill.casefold() not in seen:
+                        result.append(skill)
+                        seen.add(skill.casefold())
+                return result
 
             return {
                 "required_programming_languages":
-                    normalize_json_list(
-                        data.get(
-                            "required_programming_languages",
-                            []
-                        )
-                    ),
+                    merge_skills(required_languages, fallback_required_languages),
 
                 "required_technical_skills":
-                    normalize_json_list(
-                        data.get(
-                            "required_technical_skills",
-                            []
-                        )
-                    ),
+                    merge_skills(required_technical, fallback_required_technical),
 
                 "preferred_programming_languages":
-                    normalize_json_list(
-                        data.get(
-                            "preferred_programming_languages",
-                            []
-                        )
-                    ),
+                    merge_skills(preferred_languages, fallback_preferred_languages),
 
                 "preferred_technical_skills":
-                    normalize_json_list(
-                        data.get(
-                            "preferred_technical_skills",
-                            []
-                        )
-                    )
+                    merge_skills(preferred_technical, fallback_preferred_technical)
             }
 
+        # Old format
         required = normalize_json_list(
             data.get("required", [])
         )
@@ -367,6 +447,7 @@ def parse_job_skill_categories(required_skills_text):
                 preferred_technical
         }
 
+    # Old comma-separated format
     skills = normalize_json_list(
         required_skills_text
     )
@@ -395,17 +476,68 @@ def home():
     }
 
 
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.post("/llm/test")
+def test_llm_provider(request: LLMTestRequest):
+    connection = get_db_connection()
+    try:
+        account = connection.execute(
+            "SELECT id FROM users WHERE id = ?",
+            (request.user_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        logger.exception("Could not verify the account for the LLM test.")
+        raise HTTPException(status_code=500, detail="Could not verify the account.")
+    finally:
+        connection.close()
+
+    if account is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Sign in with a registered account before testing the AI provider.",
+        )
+
+    try:
+        response_text, provider = generate_text_with_provider(
+            "Reply with exactly: LLM connection successful."
+        )
+    except RuntimeError:
+        logger.warning("The LLM provider test failed; all configured providers are unavailable.")
+        raise HTTPException(
+            status_code=503,
+            detail="The AI provider is unavailable. Check backend configuration and provider connectivity.",
+        )
+
+    if not response_text.strip():
+        raise HTTPException(status_code=503, detail="The AI provider returned an empty response.")
+
+    configured_provider = {"hf": "huggingface"}.get(LLM_PROVIDER, LLM_PROVIDER)
+    return {
+        "status": "ok",
+        "provider": provider,
+        "fallback_used": provider != configured_provider,
+        "message": "The AI provider responded successfully.",
+    }
+
+
 # ============================================================
-# Authentication - Register
+# Authentication
 # ============================================================
 
 @app.post("/register")
 def register(user: RegisterRequest):
+    password_bytes = user.password.encode("utf-8")
+    if len(password_bytes) > 72:
+        raise HTTPException(status_code=422, detail="Password must be 72 UTF-8 bytes or fewer.")
 
     connection = get_db_connection()
-
+    # Hash password before storing it in the database
     hashed_password = bcrypt.hashpw(
-        user.password.encode("utf-8"),
+        password_bytes,
         bcrypt.gensalt()
     ).decode("utf-8")
 
@@ -435,28 +567,29 @@ def register(user: RegisterRequest):
             "message": "User registered successfully!"
         }
 
-    except Exception as error:
+    except sqlite3.IntegrityError:
 
         connection.rollback()
 
-        print(f"Registration error: {error}")
-
         raise HTTPException(
-            status_code=400,
-            detail="Could not register user. The email may already be registered."
+            status_code=409,
+            detail="This email is already registered."
         )
+    except Exception:
+        connection.rollback()
+        logger.exception("Could not register user.")
+        raise HTTPException(status_code=500, detail="Could not register the account right now.")
 
     finally:
 
         connection.close()
 
 
-# ============================================================
-# Authentication - Login
-# ============================================================
-
 @app.post("/login")
 def login(user: LoginRequest):
+    password_bytes = user.password.encode("utf-8")
+    if len(password_bytes) > 72:
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
 
     connection = get_db_connection()
 
@@ -464,11 +597,12 @@ def login(user: LoginRequest):
 
         cursor = connection.cursor()
 
+        # Get user by email
         cursor.execute(
             """
             SELECT
                 id,
-                name,
+                name AS full_name,
                 email,
                 password
             FROM users
@@ -479,6 +613,7 @@ def login(user: LoginRequest):
 
         user_data = cursor.fetchone()
 
+        # User not found
         if not user_data:
 
             raise HTTPException(
@@ -486,11 +621,13 @@ def login(user: LoginRequest):
                 detail="Invalid email or password."
             )
 
+        # Verify entered password against stored hash
         password_is_valid = bcrypt.checkpw(
-            user.password.encode("utf-8"),
+            password_bytes,
             user_data["password"].encode("utf-8")
         )
 
+        # Wrong password
         if not password_is_valid:
 
             raise HTTPException(
@@ -498,22 +635,21 @@ def login(user: LoginRequest):
                 detail="Invalid email or password."
             )
 
+        # Successful login
         return {
             "message": "User logged in successfully!",
-
             "user": {
                 "id": user_data["id"],
-                "full_name": user_data["name"],
+                "full_name": user_data["full_name"],
                 "email": user_data["email"]
             }
         }
 
     except HTTPException:
+
         raise
 
-    except Exception as error:
-
-        print(f"Login error: {error}")
+    except Exception:
 
         raise HTTPException(
             status_code=500,
@@ -534,107 +670,175 @@ async def upload_resume(
     user_id: int = Form(...),
     file: UploadFile = File(...)
 ):
-
-    allowed_extensions = [".pdf", ".docx"]
-
     if not file.filename:
+        raise HTTPException(status_code=400, detail="File name is missing.")
 
-        raise HTTPException(
-            status_code=400,
-            detail="File name is missing"
-        )
+    original_filename = Path(file.filename).name
+    file_extension = Path(original_filename).suffix.lower()
+    if file_extension not in {".pdf", ".docx"}:
+        raise HTTPException(status_code=415, detail="Only PDF and DOCX files are supported.")
 
-    file_extension = Path(file.filename).suffix.lower()
-
-    if file_extension not in allowed_extensions:
-
-        raise HTTPException(
-            status_code=400,
-            detail="Only PDF and DOCX files are allowed"
-        )
-
-    file_content = await file.read()
-
+    file_content = await file.read(10 * 1024 * 1024 + 1)
     if not file_content:
+        raise HTTPException(status_code=400, detail="The uploaded file is empty.")
+    if len(file_content) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Resume files must be 10 MB or smaller.")
 
+    stored_filename = f"{uuid.uuid4().hex}{file_extension}"
+    file_path = UPLOAD_DIR / stored_filename
+    file_path.write_bytes(file_content)
+
+    try:
+        resume_text = await run_in_threadpool(extract_resume_text, file_path)
+    except ValueError as error:
+        file_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=422, detail=str(error))
+    except Exception:
+        file_path.unlink(missing_ok=True)
+        logger.exception("Could not extract text from the uploaded resume.")
         raise HTTPException(
-            status_code=400,
-            detail="Uploaded file is empty"
+            status_code=422,
+            detail="Could not read this file. Upload a valid, text-based PDF or DOCX resume.",
         )
 
-    # Use a safe filename
-    safe_filename = Path(file.filename).name
+    if len(resume_text) > MAX_RESUME_ANALYSIS_CHARS:
+        file_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                "This resume contains too much text to analyze safely. "
+                f"Please upload a shorter version ({MAX_RESUME_ANALYSIS_CHARS:,} characters or fewer)."
+            ),
+        )
 
-    file_path = UPLOAD_DIR / safe_filename
+    try:
+        analysis = await run_in_threadpool(analyze_resume, resume_text)
+    except ValueError as error:
+        file_path.unlink(missing_ok=True)
+        logger.warning("Resume analysis could not be completed: %s", error)
+        raise HTTPException(
+            status_code=503,
+            detail=str(error),
+        )
+    except Exception:
+        file_path.unlink(missing_ok=True)
+        logger.exception("Resume analysis failed.")
+        raise HTTPException(status_code=503, detail="Resume analysis is unavailable right now. Please try again.")
 
-    with open(file_path, "wb") as output_file:
-        output_file.write(file_content)
+    # Make sure lists exist
+    programming_languages = normalize_json_list(
+        analysis.get(
+            "programming_languages",
+            []
+        )
+    )
+
+    technical_skills = normalize_json_list(
+        analysis.get(
+            "technical_skills",
+            []
+        )
+    )
+
+    connection = get_db_connection()
 
     try:
 
-        # Extract resume text
-        resume_text = extract_resume_text(file_path)
+        cursor = connection.cursor()
 
-        if not resume_text or not resume_text.strip():
-
-            raise HTTPException(
-                status_code=400,
-                detail="Could not extract text from resume"
+        cursor.execute(
+            """
+            INSERT INTO resumes (
+                user_id,
+                filename,
+                file_name,
+                file_path,
+                resume_text,
+                extracted_text,
+                summary,
+                programming_languages,
+                technical_skills,
+                soft_skills,
+                education,
+                experience,
+                strengths,
+                weaknesses
             )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user_id,
+                original_filename,
+                original_filename,
+                str(file_path),
+                resume_text,
+                resume_text,
 
-        # AI Resume Analysis
-        analysis = analyze_resume(resume_text)
+                analysis.get(
+                    "summary",
+                    ""
+                ),
 
-        connection = get_db_connection()
+                json.dumps(
+                    programming_languages
+                ),
 
-        try:
+                json.dumps(
+                    technical_skills
+                ),
 
-            cursor = connection.cursor()
+                json.dumps(
+                    analysis.get(
+                        "soft_skills",
+                        []
+                    )
+                ),
 
-            cursor.execute(
-                """
-                INSERT INTO resumes (
-                    user_id,
-                    filename,
-                    resume_text,
-                    summary
-                )
-                VALUES (?, ?, ?, ?)
-                """,
-                (
-                    user_id,
-                    safe_filename,
-                    resume_text,
-                    analysis.get("summary", "")
+                json.dumps(
+                    analysis.get(
+                        "education",
+                        []
+                    )
+                ),
+
+                json.dumps(
+                    analysis.get(
+                        "experience",
+                        []
+                    )
+                ),
+
+                json.dumps(
+                    analysis.get(
+                        "strengths",
+                        []
+                    )
+                ),
+
+                json.dumps(
+                    analysis.get(
+                        "weaknesses",
+                        []
+                    )
                 )
             )
+        )
 
-            connection.commit()
+        connection.commit()
 
-            resume_id = cursor.lastrowid
+        resume_id = cursor.lastrowid
 
-            return {
-                "message": "Resume uploaded successfully",
+        return {
+            "message": "Resume uploaded successfully",
+            "resume_id": resume_id,
+            "file_name": original_filename,
+            "text_preview": resume_text[:200],
+            "analysis": analysis
+        }
 
-                "resume_id": resume_id,
+    finally:
 
-                "filename": safe_filename,
-
-                "text_preview": resume_text[:200],
-
-                "analysis": analysis
-            }
-
-        finally:
-
-            connection.close()
-
-    except Exception:
-
-        if file_path.exists():
-            file_path.unlink()
-
-        raise
+        connection.close()
 
 
 # ============================================================
@@ -662,13 +866,67 @@ def get_resume(resume_id: int):
         resume = cursor.fetchone()
 
         if resume is None:
+            raise HTTPException(status_code=404, detail="Resume not found.")
 
-            raise HTTPException(
-                status_code=404,
-                detail="Resume not found"
+        resume_data = dict(resume)
+
+        resume_data["programming_languages"] = (
+            normalize_json_list(
+                resume_data.get(
+                    "programming_languages"
+                )
             )
+        )
 
-        return dict(resume)
+        resume_data["technical_skills"] = (
+            normalize_json_list(
+                resume_data.get(
+                    "technical_skills"
+                )
+            )
+        )
+
+        resume_data["soft_skills"] = (
+            normalize_json_list(
+                resume_data.get(
+                    "soft_skills"
+                )
+            )
+        )
+
+        resume_data["education"] = (
+            normalize_json_list(
+                resume_data.get(
+                    "education"
+                )
+            )
+        )
+
+        resume_data["experience"] = (
+            normalize_json_list(
+                resume_data.get(
+                    "experience"
+                )
+            )
+        )
+
+        resume_data["strengths"] = (
+            normalize_json_list(
+                resume_data.get(
+                    "strengths"
+                )
+            )
+        )
+
+        resume_data["weaknesses"] = (
+            normalize_json_list(
+                resume_data.get(
+                    "weaknesses"
+                )
+            )
+        )
+
+        return resume_data
 
     finally:
 
@@ -678,39 +936,120 @@ def get_resume(resume_id: int):
 # ============================================================
 # Create Job
 # ============================================================
+
 @app.post("/jobs")
 def create_job(job: JobRequest):
 
+    # AI analyzes the job
     try:
         job_analysis = analyze_job(
             job_description=job.description,
             job_title=job.title
         )
+    except Exception:
+        logger.exception("Job analysis failed; using the manually supplied skill list.")
 
-    except Exception as error:
-        print(f"Job AI analysis failed: {error}")
+        manual_required_skills = normalize_json_list(job.required_skills)
 
         job_analysis = {
-            "required_skills": [
-                skill.strip()
-                for skill in job.required_skills.split(",")
-                if skill.strip()
-            ],
-            "preferred_skills": []
+            "required_skills": manual_required_skills,
+            "preferred_skills": [],
+            "required_programming_languages": [],
+            "required_technical_skills": manual_required_skills,
+            "preferred_programming_languages": [],
+            "preferred_technical_skills": [],
+            "experience_years": 0,
+            "education": [],
+            "seniority": "",
+            "job_keywords": []
         }
 
-    skills_data = json.dumps({
-        "required": normalize_json_list(
-            job_analysis.get("required_skills", [])
-        ),
-        "preferred": normalize_json_list(
-            job_analysis.get("preferred_skills", [])
+    if not isinstance(job_analysis, dict):
+        job_analysis = {}
+
+    manual_required_skills = normalize_json_list(job.required_skills)
+    required_skills = normalize_json_list(
+        job_analysis.get(
+            "required_skills",
+            []
         )
-    })
+    )
+    required_keys = {skill.casefold() for skill in required_skills}
+    for skill in manual_required_skills:
+        if skill.casefold() not in required_keys:
+            required_skills.append(skill)
+            required_keys.add(skill.casefold())
+
+    preferred_skills = normalize_json_list(
+        job_analysis.get(
+            "preferred_skills",
+            []
+        )
+    )
+
+    job_analysis["required_skills"] = required_skills
+    job_analysis["preferred_skills"] = preferred_skills
+
+    required_programming_languages = (
+        normalize_json_list(
+            job_analysis.get(
+                "required_programming_languages",
+                []
+            )
+        )
+    )
+
+    required_technical_skills = (
+        normalize_json_list(
+            job_analysis.get(
+                "required_technical_skills",
+                []
+            )
+        )
+    )
+
+    preferred_programming_languages = (
+        normalize_json_list(
+            job_analysis.get(
+                "preferred_programming_languages",
+                []
+            )
+        )
+    )
+
+    preferred_technical_skills = (
+        normalize_json_list(
+            job_analysis.get(
+                "preferred_technical_skills",
+                []
+            )
+        )
+    )
+
+    # Store complete AI analysis
+    skills_data = json.dumps(
+        {
+            "required": required_skills,
+            "preferred": preferred_skills,
+
+            "required_programming_languages":
+                required_programming_languages,
+
+            "required_technical_skills":
+                required_technical_skills,
+
+            "preferred_programming_languages":
+                preferred_programming_languages,
+
+            "preferred_technical_skills":
+                preferred_technical_skills
+        }
+    )
 
     connection = get_db_connection()
 
     try:
+
         cursor = connection.cursor()
 
         cursor.execute(
@@ -718,9 +1057,9 @@ def create_job(job: JobRequest):
             INSERT INTO jobs (
                 title,
                 company,
+                location,
                 description,
                 required_skills,
-                location,
                 salary,
                 job_type
             )
@@ -729,9 +1068,9 @@ def create_job(job: JobRequest):
             (
                 job.title,
                 job.company,
+                job.location,
                 job.description,
                 skills_data,
-                job.location,
                 job.salary,
                 job.job_type
             )
@@ -746,6 +1085,7 @@ def create_job(job: JobRequest):
         }
 
     finally:
+
         connection.close()
 
 
@@ -753,52 +1093,70 @@ def create_job(job: JobRequest):
 # Get All Jobs
 # ============================================================
 
-@app.get("/jobs/{job_id}")
-def get_job(job_id: int):
+@app.get("/jobs")
+def get_jobs():
 
     connection = get_db_connection()
 
     try:
+
         cursor = connection.cursor()
 
         cursor.execute(
             """
             SELECT *
             FROM jobs
-            WHERE id = ?
-            """,
-            (job_id,)
+            ORDER BY created_at DESC
+            """
         )
 
-        job = cursor.fetchone()
+        jobs = cursor.fetchall()
 
-        if job is None:
-            raise HTTPException(
-                status_code=404,
-                detail="Job not found"
+        result = []
+
+        for job in jobs:
+
+            job_data = dict(job)
+
+            categories = parse_job_skill_categories(
+                job_data.get(
+                    "required_skills"
+                )
             )
 
-        job_data = dict(job)
+            required_skills, preferred_skills = parse_job_skills(
+                job_data.get("required_skills")
+            )
+            job_data["required_skills"] = required_skills
+            job_data["preferred_skills"] = preferred_skills
+            job_data["skill_data_available"] = bool(
+                required_skills or preferred_skills
+            )
 
-        required, preferred = parse_job_skills(
-            job_data.get("required_skills")
-        )
+            job_data.update(categories)
 
-        job_data["required_skills"] = required
-        job_data["preferred_skills"] = preferred
+            result.append(job_data)
 
-        return job_data
+        return {
+            "jobs": result
+        }
 
     finally:
+
         connection.close()
+
 
 # ============================================================
 # Search Jobs
+#
+# IMPORTANT:
+# This endpoint MUST come before /jobs/{job_id}
 # ============================================================
 
 @app.get("/jobs/search")
 def search_jobs(
     title: str = "",
+    location: str = "",
     skill: str = ""
 ):
 
@@ -826,6 +1184,16 @@ def search_jobs(
                 f"%{title}%"
             )
 
+        if location:
+
+            query += """
+                AND location LIKE ?
+            """
+
+            parameters.append(
+                f"%{location}%"
+            )
+
         if skill:
 
             query += """
@@ -837,7 +1205,7 @@ def search_jobs(
             )
 
         query += """
-            ORDER BY id DESC
+            ORDER BY created_at DESC
         """
 
         cursor.execute(
@@ -875,12 +1243,15 @@ def match_resume_with_job(
 
         cursor = connection.cursor()
 
+        # ----------------------------------------------------
         # Get resume
+        # ----------------------------------------------------
+
         cursor.execute(
             """
             SELECT
-                id,
-                resume_text
+                programming_languages,
+                technical_skills
             FROM resumes
             WHERE id = ?
             """,
@@ -890,26 +1261,16 @@ def match_resume_with_job(
         resume = cursor.fetchone()
 
         if resume is None:
+            raise HTTPException(status_code=404, detail="Resume not found.")
 
-            raise HTTPException(
-                status_code=404,
-                detail="Resume not found"
-            )
-
-        if not resume["resume_text"]:
-
-            raise HTTPException(
-                status_code=400,
-                detail="Resume text is empty"
-            )
-
+        # ----------------------------------------------------
         # Get job
+        # ----------------------------------------------------
+
         cursor.execute(
             """
             SELECT
-                id,
                 title,
-                description,
                 required_skills
             FROM jobs
             WHERE id = ?
@@ -920,78 +1281,67 @@ def match_resume_with_job(
         job = cursor.fetchone()
 
         if job is None:
+            raise HTTPException(status_code=404, detail="Job not found.")
 
-            raise HTTPException(
-                status_code=404,
-                detail="Job not found"
-            )
+        # ----------------------------------------------------
+        # Parse resume skills
+        # ----------------------------------------------------
 
-        # Analyze resume
-        resume_analysis = analyze_resume(
-            resume["resume_text"]
-        )
-
-        resume_programming_languages = normalize_json_list(
-            resume_analysis.get(
-                "programming_languages",
-                []
+        resume_programming_languages = (
+            normalize_json_list(
+                resume["programming_languages"]
             )
         )
 
-        resume_technical_skills = normalize_json_list(
-            resume_analysis.get(
-                "technical_skills",
-                []
+        resume_technical_skills = (
+            normalize_json_list(
+                resume["technical_skills"]
             )
         )
 
+        # ----------------------------------------------------
         # Parse job skills
+        # ----------------------------------------------------
+
         job_categories = parse_job_skill_categories(
             job["required_skills"]
         )
 
-        required_programming_languages = job_categories[
-            "required_programming_languages"
-        ]
+        required_programming_languages = (
+            job_categories[
+                "required_programming_languages"
+            ]
+        )
 
-        required_technical_skills = job_categories[
-            "required_technical_skills"
-        ]
+        required_technical_skills = (
+            job_categories[
+                "required_technical_skills"
+            ]
+        )
 
-        preferred_programming_languages = job_categories[
-            "preferred_programming_languages"
-        ]
+        preferred_programming_languages = (
+            job_categories[
+                "preferred_programming_languages"
+            ]
+        )
 
-        preferred_technical_skills = job_categories[
-            "preferred_technical_skills"
-        ]
+        preferred_technical_skills = (
+            job_categories[
+                "preferred_technical_skills"
+            ]
+        )
 
-        # Debug
-        print("\n========== MATCH DEBUG ==========")
-
-        print("RESUME PROGRAMMING LANGUAGES:")
-        print(resume_programming_languages)
-
-        print("RESUME TECHNICAL SKILLS:")
-        print(resume_technical_skills)
-
-        print("REQUIRED PROGRAMMING LANGUAGES:")
-        print(required_programming_languages)
-
-        print("REQUIRED TECHNICAL SKILLS:")
-        print(required_technical_skills)
-
-        print("PREFERRED PROGRAMMING LANGUAGES:")
-        print(preferred_programming_languages)
-
-        print("PREFERRED TECHNICAL SKILLS:")
-        print(preferred_technical_skills)
-
-        print("=================================\n")
-
+        # ----------------------------------------------------
         # AI Job Matching
-        match_result = analyze_job_match(
+        #
+        # LLM decides suitability and recommends improvements:
+        # - matched skills
+        # - missing skills
+        # - improvement plan
+        # - explanation
+        # ----------------------------------------------------
 
+        match_result = analyze_job_match(
             resume_programming_languages=
                 resume_programming_languages,
 
@@ -1008,10 +1358,15 @@ def match_resume_with_job(
                 preferred_programming_languages,
 
             preferred_technical_skills=
-                preferred_technical_skills
+                preferred_technical_skills,
+
+            job_title=job["title"],
         )
 
-        # Read AI result
+        # ----------------------------------------------------
+        # Read LLM result
+        # ----------------------------------------------------
+
         is_suitable = bool(
             match_result.get(
                 "is_suitable",
@@ -1054,87 +1409,103 @@ def match_resume_with_job(
             ""
         )
 
-        # Check existing match
+        # ----------------------------------------------------
+        # Save match
+        # ----------------------------------------------------
+
         cursor.execute(
             """
-            SELECT id
-            FROM job_matches
-            WHERE resume_id = ?
-            AND job_id = ?
+            INSERT INTO job_matches (
+                resume_id,
+                job_id,
+                match_score,
+                explanation,
+                matched_skills,
+                missing_skills,
+                preferred_matched_skills,
+                improvement_plan,
+                suitability,
+                is_suitable,
+                match_status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+
+            ON CONFLICT(resume_id, job_id)
+            DO UPDATE SET
+                match_score =
+                    excluded.match_score,
+
+                explanation =
+                    excluded.explanation,
+
+                matched_skills =
+                    excluded.matched_skills,
+
+                missing_skills =
+                    excluded.missing_skills,
+
+                preferred_matched_skills =
+                    excluded.preferred_matched_skills,
+
+                improvement_plan =
+                    excluded.improvement_plan,
+
+                suitability =
+                    excluded.suitability,
+
+                is_suitable =
+                    excluded.is_suitable,
+
+                match_status =
+                    excluded.match_status
             """,
             (
                 resume_id,
-                job_id
+                job_id,
+                score,
+                explanation,
+                json.dumps(matched),
+                json.dumps(missing),
+                json.dumps(matched_preferred),
+                json.dumps(improvement_plan),
+                suitability,
+                int(is_suitable),
+                "completed"
             )
         )
-
-        existing_match = cursor.fetchone()
-
-        if existing_match:
-
-            cursor.execute(
-                """
-                UPDATE job_matches
-                SET
-                    match_score = ?,
-                    explanation = ?
-                WHERE id = ?
-                """,
-                (
-                    score,
-                    explanation,
-                    existing_match["id"]
-                )
-            )
-
-        else:
-
-            cursor.execute(
-                """
-                INSERT INTO job_matches (
-                    resume_id,
-                    job_id,
-                    match_score,
-                    explanation
-                )
-                VALUES (?, ?, ?, ?)
-                """,
-                (
-                    resume_id,
-                    job_id,
-                    score,
-                    explanation
-                )
-            )
 
         connection.commit()
 
         return {
-
             "resume_id": resume_id,
-
             "job_id": job_id,
-
             "job_title": job["title"],
-
             "match_score": score,
-
+            "score_label": match_result.get("score_label", "Skill match"),
+            "skill_data_available": match_result.get(
+                "skill_data_available",
+                False,
+            ),
             "is_suitable": is_suitable,
-
             "suitability": suitability,
-
             "matched_skills": matched,
-
             "missing_skills": missing,
-
             "preferred_matched_skills":
                 matched_preferred,
-
-            "improvement_plan":
-                improvement_plan,
-
+            "missing_preferred_skills": match_result.get(
+                "missing_preferred_skills",
+                [],
+            ),
+            "improvement_plan": improvement_plan,
             "explanation": explanation
         }
+
+    except RuntimeError as error:
+        logger.exception("Could not calculate resume-job match.")
+        raise HTTPException(
+            status_code=503,
+            detail="Job matching is unavailable right now. Please try again.",
+        ) from error
 
     finally:
 
@@ -1162,10 +1533,13 @@ def get_resume_matches(resume_id: int):
                 job_matches.job_id,
                 job_matches.match_score,
                 job_matches.explanation,
+                job_matches.matched_skills,
+                job_matches.missing_skills,
+                job_matches.preferred_matched_skills,
 
                 jobs.title,
                 jobs.company,
-                jobs.description,
+                jobs.location,
                 jobs.required_skills
 
             FROM job_matches
@@ -1188,15 +1562,29 @@ def get_resume_matches(resume_id: int):
 
             match_data = dict(match)
 
-            required_skills, preferred_skills = (
-                parse_job_skills(
-                    match_data.get("required_skills")
+            match_data["matched_skills"] = (
+                normalize_json_list(
+                    match_data[
+                        "matched_skills"
+                    ]
                 )
             )
 
-            match_data["required_skills"] = required_skills
+            match_data["missing_skills"] = (
+                normalize_json_list(
+                    match_data[
+                        "missing_skills"
+                    ]
+                )
+            )
 
-            match_data["preferred_skills"] = preferred_skills
+            match_data[
+                "preferred_matched_skills"
+            ] = normalize_json_list(
+                match_data.get(
+                    "preferred_matched_skills"
+                )
+            )
 
             result.append(match_data)
 
@@ -1215,7 +1603,7 @@ def get_resume_matches(resume_id: int):
 # ============================================================
 
 @app.post("/resume/{resume_id}/career-advice")
-def get_career_advice(resume_id: int):
+def get_career_advice(resume_id: int, job_id: int | None = None):
 
     connection = get_db_connection()
 
@@ -1223,10 +1611,19 @@ def get_career_advice(resume_id: int):
 
         cursor = connection.cursor()
 
-        # Get resume
+        # ----------------------------------------------------
+        # Get resume information
+        # ----------------------------------------------------
+
         cursor.execute(
             """
-            SELECT resume_text
+            SELECT
+                extracted_text,
+                programming_languages,
+                technical_skills,
+                soft_skills,
+                strengths,
+                weaknesses
             FROM resumes
             WHERE id = ?
             """,
@@ -1236,197 +1633,138 @@ def get_career_advice(resume_id: int):
         resume = cursor.fetchone()
 
         if resume is None:
+            raise HTTPException(status_code=404, detail="Resume not found.")
 
-            raise HTTPException(
-                status_code=404,
-                detail="Resume not found"
-            )
-
-        resume_text = resume["resume_text"] or ""
-
-        if not resume_text.strip():
-
-            raise HTTPException(
-                status_code=400,
-                detail="Resume text is empty"
-            )
-
-        # Analyze resume
-        analysis = analyze_resume(resume_text)
-
-        programming_languages = normalize_json_list(
-            analysis.get(
-                "programming_languages",
-                []
+        programming_languages = (
+            normalize_json_list(
+                resume[
+                    "programming_languages"
+                ]
             )
         )
 
-        technical_skills = normalize_json_list(
-            analysis.get(
-                "technical_skills",
-                []
+        technical_skills = (
+            normalize_json_list(
+                resume[
+                    "technical_skills"
+                ]
             )
         )
 
-        soft_skills = normalize_json_list(
-            analysis.get(
-                "soft_skills",
-                []
+        soft_skills = (
+            normalize_json_list(
+                resume[
+                    "soft_skills"
+                ]
             )
         )
 
-        strengths = normalize_json_list(
-            analysis.get(
-                "strengths",
-                []
+        strengths = (
+            normalize_json_list(
+                resume[
+                    "strengths"
+                ]
             )
         )
 
-        weaknesses = normalize_json_list(
-            analysis.get(
-                "weaknesses",
-                []
+        weaknesses = (
+            normalize_json_list(
+                resume[
+                    "weaknesses"
+                ]
             )
         )
 
-        # Generate Career Advice
-        advice = generate_rag_career_advice(
-
-            resume_text=resume_text,
-
-            technical_skills=(
-                programming_languages + technical_skills
-            ),
-
-            soft_skills=soft_skills,
-
-            strengths=strengths,
-
-            weaknesses=weaknesses,
-
-            missing_skills=[]
-        )
-
-        if isinstance(advice, dict):
-
-            advice_text = advice.get(
-                "career_advice",
-                ""
+        selected_job = None
+        if job_id is not None:
+            cursor.execute(
+                "SELECT id, title, required_skills FROM jobs WHERE id = ?",
+                (job_id,),
             )
+            selected_job = cursor.fetchone()
+            if selected_job is None:
+                raise HTTPException(status_code=404, detail="Job not found.")
 
-            skills_to_learn = advice.get(
-                "skills_to_learn",
-                []
-            )
-
-            resume_improvements = advice.get(
-                "resume_improvements",
-                []
-            )
-
-            certifications = advice.get(
-                "certifications",
-                []
-            )
-
-            learning_roadmap = advice.get(
-                "learning_roadmap",
-                []
-            )
-
+        if selected_job is None:
+            analysis = build_career_advice_fallback("", [], [])
+            analysis.update({
+                "ai_fallback": False,
+                "message": "Choose a target job to calculate skill gaps and build a roadmap.",
+                "skills_to_learn": [],
+                "learning_roadmap": [],
+            })
+            match_result = {
+                "matched_skills": [],
+                "missing_skills": [],
+                "preferred_matched_skills": [],
+                "missing_preferred_skills": [],
+                "skill_data_available": False,
+            }
         else:
-
-            advice_text = str(advice)
-
-            skills_to_learn = []
-
-            resume_improvements = []
-
-            certifications = []
-
-            learning_roadmap = []
+            required_skills, preferred_skills = parse_job_skills(
+                selected_job["required_skills"]
+            )
+            match_result = compute_skill_match(
+                programming_languages + technical_skills,
+                required_skills,
+                preferred_skills,
+            )
+            all_technical_skills = programming_languages + technical_skills
+            analysis = generate_rag_career_advice(
+                resume_text=resume["extracted_text"] or "",
+                technical_skills=all_technical_skills,
+                soft_skills=soft_skills,
+                strengths=strengths,
+                weaknesses=weaknesses,
+                missing_skills=match_result["missing_skills"],
+                job_title=selected_job["title"],
+                matched_required_skills=match_result["matched_skills"],
+                missing_preferred_skills=match_result[
+                    "missing_preferred_skills"
+                ],
+                matched_preferred_skills=match_result[
+                    "preferred_matched_skills"
+                ],
+            )
 
         return {
-
             "resume_id": resume_id,
-
-            "programming_languages":
-                programming_languages,
-
-            "technical_skills":
-                technical_skills,
-
-            "soft_skills":
-                soft_skills,
-
-            "strengths":
-                strengths,
-
-            "weaknesses":
-                weaknesses,
-
-            "career_advice":
-                advice_text,
-
-            "skills_to_learn":
-                skills_to_learn,
-
-            "resume_improvements":
-                resume_improvements,
-
-            "certifications":
-                certifications,
-
-            "learning_roadmap":
-                learning_roadmap,
-
-            "missing_skills": []
+            "target_job": (
+                {
+                    "id": selected_job["id"],
+                    "title": selected_job["title"],
+                }
+                if selected_job is not None
+                else None
+            ),
+            "programming_languages": programming_languages,
+            "technical_skills": technical_skills,
+            "career_advice": analysis["career_advice"],
+            "priority_gaps": analysis["priority_gaps"],
+            "skills_to_learn": analysis["skills_to_learn"],
+            "resume_improvements": analysis["resume_improvements"],
+            "certifications": analysis["certifications"],
+            "learning_resources": analysis["learning_resources"],
+            "roadmap": analysis["learning_roadmap"],
+            "learning_roadmap": analysis["learning_roadmap"],
+            "ai_fallback": analysis["ai_fallback"],
+            "message": analysis["message"],
+            "matched_required_skills": match_result["matched_skills"],
+            "missing_skills": match_result["missing_skills"],
+            "preferred_matched_skills": match_result[
+                "preferred_matched_skills"
+            ],
+            "missing_preferred_skills": match_result[
+                "missing_preferred_skills"
+            ],
+            "skill_data_available": match_result["skill_data_available"],
         }
 
     finally:
 
         connection.close()
 
-# ============================================================
-# Get All Jobs
-# ============================================================
 
-@app.get("/jobs")
-def get_jobs():
-
-    connection = get_db_connection()
-
-    try:
-        cursor = connection.cursor()
-
-        cursor.execute("SELECT * FROM jobs ORDER BY id DESC")
-
-        jobs = cursor.fetchall()
-
-        result = []
-
-        for job in jobs:
-            job_data = dict(job)
-
-            required, preferred = parse_job_skills(
-                job_data.get("required_skills")
-            )
-
-            categories = parse_job_skill_categories(
-                job_data.get("required_skills")
-            )
-
-            job_data["required_skills"] = required
-            job_data["preferred_skills"] = preferred
-
-            job_data.update(categories)
-
-            result.append(job_data)
-
-        return {"jobs": result}
-
-    finally:
-        connection.close()
 # ============================================================
 # Get Single Job
 # ============================================================
@@ -1452,29 +1790,40 @@ def get_job(job_id: int):
         job = cursor.fetchone()
 
         if job is None:
-
-            raise HTTPException(
-                status_code=404,
-                detail="Job not found"
-            )
+            raise HTTPException(status_code=404, detail="Job not found.")
 
         job_data = dict(job)
 
         required_skills, preferred_skills = (
             parse_job_skills(
-                job_data.get("required_skills")
+                job_data.get(
+                    "required_skills"
+                )
             )
         )
 
-        categories = parse_job_skill_categories(
-            job_data.get("required_skills")
+        categories = (
+            parse_job_skill_categories(
+                job_data.get(
+                    "required_skills"
+                )
+            )
         )
 
-        job_data["required_skills"] = required_skills
+        job_data["required_skills"] = (
+            required_skills
+        )
 
-        job_data["preferred_skills"] = preferred_skills
+        job_data["preferred_skills"] = (
+            preferred_skills
+        )
+        job_data["skill_data_available"] = bool(
+            required_skills or preferred_skills
+        )
 
-        job_data.update(categories)
+        job_data.update(
+            categories
+        )
 
         return job_data
 
@@ -1486,39 +1835,118 @@ def get_job(job_id: int):
 # ============================================================
 # Update Job
 # ============================================================
-@app.put("/jobs/{job_id}")
-def update_job(job_id: int, job: JobRequest):
 
+@app.put("/jobs/{job_id}")
+def update_job(
+    job_id: int,
+    job: JobRequest
+):
+
+    # Analyze updated job
     try:
         job_analysis = analyze_job(
             job_description=job.description,
             job_title=job.title
         )
+    except Exception:
+        logger.exception("Updated job analysis failed; using manually supplied skills.")
 
-    except Exception as error:
-        print(f"Job AI analysis failed: {error}")
+        manual_required_skills = normalize_json_list(job.required_skills)
 
         job_analysis = {
-            "required_skills": [
-                skill.strip()
-                for skill in job.required_skills.split(",")
-                if skill.strip()
-            ],
-            "preferred_skills": []
+            "required_skills": manual_required_skills,
+            "preferred_skills": [],
+            "required_programming_languages": [],
+            "required_technical_skills": manual_required_skills,
+            "preferred_programming_languages": [],
+            "preferred_technical_skills": []
         }
 
-    skills_data = json.dumps({
-        "required": normalize_json_list(
-            job_analysis.get("required_skills", [])
-        ),
-        "preferred": normalize_json_list(
-            job_analysis.get("preferred_skills", [])
+    if not isinstance(job_analysis, dict):
+        job_analysis = {}
+
+    manual_required_skills = normalize_json_list(job.required_skills)
+    required_skills = normalize_json_list(
+        job_analysis.get(
+            "required_skills",
+            []
         )
-    })
+    )
+    required_keys = {skill.casefold() for skill in required_skills}
+    for skill in manual_required_skills:
+        if skill.casefold() not in required_keys:
+            required_skills.append(skill)
+            required_keys.add(skill.casefold())
+
+    preferred_skills = normalize_json_list(
+        job_analysis.get(
+            "preferred_skills",
+            []
+        )
+    )
+
+    required_programming_languages = (
+        normalize_json_list(
+            job_analysis.get(
+                "required_programming_languages",
+                []
+            )
+        )
+    )
+
+    required_technical_skills = (
+        normalize_json_list(
+            job_analysis.get(
+                "required_technical_skills",
+                []
+            )
+        )
+    )
+
+    preferred_programming_languages = (
+        normalize_json_list(
+            job_analysis.get(
+                "preferred_programming_languages",
+                []
+            )
+        )
+    )
+
+    preferred_technical_skills = (
+        normalize_json_list(
+            job_analysis.get(
+                "preferred_technical_skills",
+                []
+            )
+        )
+    )
+
+    job_analysis["required_skills"] = required_skills
+    job_analysis["preferred_skills"] = preferred_skills
+
+    skills_data = json.dumps(
+        {
+            "required": required_skills,
+            "preferred": preferred_skills,
+
+            "required_programming_languages":
+                required_programming_languages,
+
+            "required_technical_skills":
+                required_technical_skills,
+
+            "preferred_programming_languages":
+                preferred_programming_languages,
+
+            "preferred_technical_skills":
+                preferred_technical_skills
+        }
+    )
 
     connection = get_db_connection()
 
     try:
+
         cursor = connection.cursor()
 
         cursor.execute(
@@ -1527,39 +1955,39 @@ def update_job(job_id: int, job: JobRequest):
             SET
                 title = ?,
                 company = ?,
+                location = ?,
                 description = ?,
                 required_skills = ?,
-                location = ?,
                 salary = ?,
                 job_type = ?
+
             WHERE id = ?
             """,
             (
                 job.title,
                 job.company,
+                job.location,
                 job.description,
                 skills_data,
-                job.location,
                 job.salary,
                 job.job_type,
                 job_id
             )
         )
 
-        if cursor.rowcount == 0:
-            raise HTTPException(
-                status_code=404,
-                detail="Job not found"
-            )
-
         connection.commit()
+
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Job not found.")
 
         return {
             "message": "Job updated successfully",
-            "job_id": job_id
+            "job_id": job_id,
+            "analysis": job_analysis
         }
 
     finally:
+
         connection.close()
 
 
@@ -1575,22 +2003,6 @@ def delete_job(job_id: int):
     try:
 
         cursor = connection.cursor()
-
-        cursor.execute(
-            """
-            SELECT id
-            FROM jobs
-            WHERE id = ?
-            """,
-            (job_id,)
-        )
-
-        if cursor.fetchone() is None:
-
-            raise HTTPException(
-                status_code=404,
-                detail="Job not found"
-            )
 
         cursor.execute(
             """
@@ -1610,6 +2022,9 @@ def delete_job(job_id: int):
 
         connection.commit()
 
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Job not found.")
+
         return {
             "message": "Job deleted successfully",
             "job_id": job_id
@@ -1621,7 +2036,7 @@ def delete_job(job_id: int):
 
 
 # ============================================================
-# Get User Resumes
+# User Resumes
 # ============================================================
 
 @app.get("/resumes")
@@ -1638,21 +2053,20 @@ def get_user_resumes(user_id: int):
             SELECT
                 id,
                 user_id,
-                filename,
-                summary
+                COALESCE(file_name, filename, 'Untitled resume') AS file_name,
+                summary,
+                created_at
             FROM resumes
             WHERE user_id = ?
-            ORDER BY id DESC
+            ORDER BY created_at DESC, id DESC
             """,
             (user_id,)
         )
 
-        resumes = cursor.fetchall()
-
         return {
             "resumes": [
                 dict(resume)
-                for resume in resumes
+                for resume in cursor.fetchall()
             ]
         }
 
@@ -1660,10 +2074,6 @@ def get_user_resumes(user_id: int):
 
         connection.close()
 
-
-# ============================================================
-# Delete Resume
-# ============================================================
 
 @app.delete("/resume/{resume_id}")
 def delete_resume(
@@ -1679,24 +2089,20 @@ def delete_resume(
 
         cursor.execute(
             """
-            SELECT filename
+            SELECT file_path
             FROM resumes
             WHERE id = ?
             AND user_id = ?
             """,
-            (
-                resume_id,
-                user_id
-            )
+            (resume_id, user_id)
         )
 
         resume = cursor.fetchone()
 
         if resume is None:
-
             raise HTTPException(
                 status_code=404,
-                detail="Resume not found"
+                detail="Resume not found for this account."
             )
 
         cursor.execute(
@@ -1713,26 +2119,21 @@ def delete_resume(
             WHERE id = ?
             AND user_id = ?
             """,
-            (
-                resume_id,
-                user_id
-            )
+            (resume_id, user_id)
         )
 
         connection.commit()
 
-        # Delete uploaded file safely
-        stored_file = (
-            UPLOAD_DIR / Path(resume["filename"]).name
-        ).resolve()
+        file_path = resume["file_path"]
 
-        if stored_file.parent == UPLOAD_DIR.resolve():
+        if file_path:
+            stored_file = Path(file_path)
 
             if stored_file.exists():
                 stored_file.unlink()
 
         return {
-            "message": "Resume deleted successfully",
+            "message": "Resume deleted successfully.",
             "resume_id": resume_id
         }
 

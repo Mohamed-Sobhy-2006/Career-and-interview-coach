@@ -1,4 +1,8 @@
-﻿const API_URL = "http://localhost:8000";
+const API_URL = window.API_BASE_URL || (
+  window.location.protocol === "file:"
+    ? "http://127.0.0.1:8000"
+    : `${window.location.protocol}//${window.location.hostname || "localhost"}:8000`
+);
 
 const authShell = document.querySelector("#auth-shell");
 const appShell = document.querySelector("#app-shell");
@@ -57,6 +61,49 @@ function showToast(message) {
   toastTimer = setTimeout(() => {
     toast.classList.remove("show");
   }, 3400);
+}
+
+
+async function testLlmProvider(button) {
+  const status = document.querySelector("#llm-test-status");
+  const user = getSavedUser();
+  if (!status || !button) return;
+
+  if (!user?.id) {
+    status.dataset.state = "error";
+    status.textContent = "Sign in with a registered account before testing the AI provider.";
+    return;
+  }
+
+  button.disabled = true;
+  status.dataset.state = "working";
+  status.textContent = "Testing the configured provider…";
+
+  try {
+    const response = await fetch(`${API_URL}/llm/test`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: Number(user.id) })
+    });
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(getApiError(data, "The AI provider test failed."));
+    }
+
+    const provider = data.provider === "huggingface"
+      ? "Hugging Face"
+      : data.provider.charAt(0).toUpperCase() + data.provider.slice(1);
+    status.dataset.state = "success";
+    status.textContent = data.fallback_used
+      ? `Connected through the ${provider} fallback.`
+      : `Connected through ${provider}.`;
+  } catch (error) {
+    status.dataset.state = "error";
+    status.textContent = error.message || "Could not test the AI provider.";
+  } finally {
+    button.disabled = false;
+  }
 }
 
 
@@ -159,6 +206,12 @@ function showApp(userName) {
       .join("")
       .toUpperCase();
 
+  const accountLabel = document.querySelector("#llm-test-account");
+  const user = getSavedUser();
+  if (accountLabel) {
+    accountLabel.textContent = user?.email || "signed-in account";
+  }
+
   setView("overview");
 }
 
@@ -227,11 +280,15 @@ function setView(viewName) {
    CAREER ADVISOR MODAL
 ========================= */
 
+let careerAdviceRequestId = 0;
+
 async function loadCareerAdvice() {
 
+  const requestId = ++careerAdviceRequestId;
   const loading = document.querySelector("#career-advisor-loading");
   const empty = document.querySelector("#career-advisor-empty");
   const result = document.querySelector("#career-advisor-result");
+  const targetJob = document.querySelector("#career-advisor-job");
   const resumeId = localStorage.getItem("resume_id");
 
   loading.hidden = false;
@@ -245,8 +302,12 @@ async function loadCareerAdvice() {
   }
 
   try {
+    const targetJobId = await loadCareerJobOptions(targetJob);
+    const query = targetJobId
+      ? `?job_id=${encodeURIComponent(targetJobId)}`
+      : "";
     const response = await fetch(
-      `${API_URL}/resume/${resumeId}/career-advice`,
+      `${API_URL}/resume/${resumeId}/career-advice${query}`,
       { method: "POST" }
     );
     const data = await response.json();
@@ -254,33 +315,27 @@ async function loadCareerAdvice() {
     if (!response.ok || data.error) {
       throw new Error(getApiError(data, "Could not load career advice."));
     }
+    if (requestId !== careerAdviceRequestId) return;
 
     document.querySelector("#career-advice-text").textContent =
       data.career_advice || "No career advice was generated yet.";
 
-    renderList(
-      "#career-missing-skills",
-      data.missing_skills
-    );
+    renderPriorityGaps(data.priority_gaps);
+    renderCareerRoadmap(data.roadmap || data.learning_roadmap);
+    renderAdvisorList("#career-certifications", data.certifications);
+    renderAdvisorList("#career-learning-resources", data.learning_resources);
+    renderAdvisorList("#career-resume-improvements", data.resume_improvements);
 
-    renderAdvisorList(
-      "#career-roadmap",
-      data.learning_roadmap
-    );
-
-    renderAdvisorList(
-      "#career-certifications",
-      data.certifications
-    );
-
-    renderAdvisorList(
-      "#career-resume-improvements",
-      data.resume_improvements
-    );
+    const message = document.querySelector("#career-advisor-message");
+    message.textContent = data.message || "";
+    message.hidden = !data.message;
+    document.querySelector("#career-advice-retry").hidden =
+      !data.ai_fallback;
 
     loading.hidden = true;
     result.hidden = false;
   } catch (error) {
+    if (requestId !== careerAdviceRequestId) return;
     console.error(error);
     loading.hidden = true;
     empty.hidden = false;
@@ -288,6 +343,132 @@ async function loadCareerAdvice() {
     empty.querySelector("p").textContent = error.message;
   }
 }
+
+async function loadCareerJobOptions(select) {
+  const response = await fetch(`${API_URL}/jobs`);
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(getApiError(data, "Could not load target jobs."));
+  }
+
+  const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+  const selectedJobId =
+    select.value || localStorage.getItem("career_target_job_id") || "";
+  select.replaceChildren();
+
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = jobs.length
+    ? "Choose a target job"
+    : "No jobs available";
+  select.appendChild(placeholder);
+
+  jobs.forEach((job) => {
+    const option = document.createElement("option");
+    option.value = String(job.id);
+    option.textContent = `${job.title} · ${job.company}`;
+    select.appendChild(option);
+  });
+
+  const hasSavedJob = jobs.some(
+    (job) => String(job.id) === selectedJobId
+  );
+  const defaultJobId = hasSavedJob
+    ? selectedJobId
+    : (jobs.length ? String(jobs[0].id) : "");
+  select.value = defaultJobId;
+  if (defaultJobId) {
+    localStorage.setItem("career_target_job_id", defaultJobId);
+  } else {
+    localStorage.removeItem("career_target_job_id");
+  }
+  return defaultJobId;
+}
+
+function renderPriorityGaps(items = []) {
+  const container = document.querySelector("#career-missing-skills");
+  container.innerHTML = "";
+
+  if (!Array.isArray(items) || !items.length) {
+    container.textContent = "No job skill gaps found.";
+    return;
+  }
+
+  items.forEach((gap) => {
+    if (!gap || typeof gap !== "object" || !gap.skill) return;
+    const card = document.createElement("article");
+    card.className = "career-gap-card";
+
+    const title = document.createElement("h3");
+    title.textContent = gap.skill;
+    card.appendChild(title);
+
+    if (gap.why_it_matters) {
+      const why = document.createElement("p");
+      why.textContent = gap.why_it_matters;
+      card.appendChild(why);
+    }
+
+    if (gap.how_to_learn) {
+      const action = document.createElement("p");
+      action.className = "career-gap-action";
+      action.textContent = gap.how_to_learn;
+      card.appendChild(action);
+    }
+
+    container.appendChild(card);
+  });
+}
+
+function renderCareerRoadmap(items = []) {
+  const container = document.querySelector("#career-roadmap");
+  container.innerHTML = "";
+
+  if (!Array.isArray(items) || !items.length) {
+    container.textContent = "A roadmap will appear when skill gaps are found.";
+    return;
+  }
+
+  items.forEach((item) => {
+    if (!item || typeof item !== "object" || !item.step) return;
+    const step = document.createElement("li");
+    step.className = "career-roadmap-step";
+
+    const timeframe = document.createElement("span");
+    timeframe.className = "roadmap-timeframe";
+    timeframe.textContent = item.timeframe || "Next";
+    step.appendChild(timeframe);
+
+    if (item.skill) {
+      const skill = document.createElement("strong");
+      skill.textContent = item.skill;
+      step.appendChild(skill);
+    }
+
+    const description = document.createElement("p");
+    description.textContent = item.step;
+    step.appendChild(description);
+    container.appendChild(step);
+  });
+}
+
+document.querySelector("#career-advisor-job")?.addEventListener(
+  "change",
+  (event) => {
+    const jobId = event.currentTarget.value;
+    if (jobId) {
+      localStorage.setItem("career_target_job_id", jobId);
+    } else {
+      localStorage.removeItem("career_target_job_id");
+    }
+    loadCareerAdvice();
+  }
+);
+
+document.querySelector("#career-advice-retry")?.addEventListener(
+  "click",
+  loadCareerAdvice
+);
 
 function openAdvisor() {
 
@@ -299,7 +480,7 @@ function openAdvisor() {
   result.hidden = true;
   result.textContent = "";
   button.disabled = false;
-  button.textContent = "Get advice â†’";
+  button.textContent = "Get advice →";
 
   modal
     .querySelector("textarea")
@@ -404,8 +585,15 @@ async function requestCareerAdvice() {
   result.textContent = "Reading your resume and match history...";
 
   try {
+    const targetJobId =
+      document.querySelector("#career-advisor-job")?.value ||
+      localStorage.getItem("career_target_job_id") ||
+      "";
+    const query = targetJobId
+      ? `?job_id=${encodeURIComponent(targetJobId)}`
+      : "";
     const response = await fetch(
-      `${API_URL}/resume/${resumeId}/career-advice`,
+      `${API_URL}/resume/${resumeId}/career-advice${query}`,
       { method: "POST" }
     );
     const data = await response.json();
@@ -415,13 +603,16 @@ async function requestCareerAdvice() {
       return;
     }
 
-    result.textContent = data.career_advice || "No advice was generated yet.";
+    result.textContent = [
+      data.career_advice || "No advice was generated yet.",
+      data.message || ""
+    ].filter(Boolean).join("\n\n");
   } catch (error) {
     console.error(error);
     result.textContent = "Could not connect to the server.";
   } finally {
     button.disabled = false;
-    button.textContent = "Get advice â†’";
+    button.textContent = "Get advice →";
   }
 }
 
@@ -543,12 +734,6 @@ async function handleUpload(file) {
     }
 
 
-    console.log(
-      "Resume analysis:",
-      data
-    );
-
-
     /*
      * Save resume ID for later
      * job matching and career advice.
@@ -558,6 +743,10 @@ async function handleUpload(file) {
       "resume_id",
       data.resume_id
     );
+
+    window.dispatchEvent(new CustomEvent("resume-uploaded", {
+      detail: { resumeId: data.resume_id }
+    }));
 
 
     showToast(
@@ -658,10 +847,18 @@ function renderList(
   const container =
     document.querySelector(selector);
 
+  container.classList.add("skill-tags");
   container.innerHTML = "";
 
+  const listItems = Array.isArray(items)
+    ? items
+    : (typeof items === "string" && items.trim() ? [items] : []);
+  const displayItems = listItems
+    .filter((item) => typeof item === "string" || typeof item === "number")
+    .map((item) => String(item).trim())
+    .filter(Boolean);
 
-  if (!items || !items.length) {
+  if (!displayItems.length) {
 
     container.textContent =
       "No information found.";
@@ -670,7 +867,7 @@ function renderList(
   }
 
 
-  items.forEach((item) => {
+  displayItems.forEach((item) => {
 
     const element =
       document.createElement("span");
@@ -745,7 +942,7 @@ function renderResumes(resumes) {
   if (!resumes.length) {
     container.innerHTML = `
       <div class="empty-state">
-        <span class="empty-icon">â—‡</span>
+        <span class="empty-icon">◇</span>
         <h2>No resumes yet</h2>
         <p>Upload a PDF or DOCX to create your first analyzed resume.</p>
       </div>
@@ -772,7 +969,7 @@ function renderResumes(resumes) {
             View analysis
           </button>
           <button class="icon-button danger-button" aria-label="Delete resume" data-action="delete-resume" data-resume-id="${resume.id}">
-            Ã—
+            ×
           </button>
         </div>
       </article>
@@ -919,7 +1116,7 @@ function renderJobs(jobs) {
       <div class="empty-state">
 
         <span class="empty-icon">
-          â–±
+          ▱
         </span>
 
         <h2>
@@ -941,6 +1138,20 @@ function renderJobs(jobs) {
 
     const card =
       document.createElement("article");
+
+    const requiredSkills = Array.isArray(job.required_skills)
+      ? job.required_skills
+      : [];
+    const preferredSkills = Array.isArray(job.preferred_skills)
+      ? job.preferred_skills
+      : [];
+    const skillsUnavailable = job.skill_data_available === false;
+    const requiredSkillSummary = requiredSkills.join(", ") || (
+      skillsUnavailable
+        ? "No skills specified; match score unavailable."
+        : "None listed."
+    );
+    const preferredSkillSummary = preferredSkills.join(", ") || "None listed.";
 
     card.className =
       "job-card";
@@ -987,18 +1198,14 @@ function renderJobs(jobs) {
 
 
       <div class="job-skills">
-
-        <strong>
-          Required skills:
-        </strong>
-
-        <span>
-          ${escapeHtml(
-            job.required_skills ||
-            "Not specified"
-          )}
-        </span>
-
+        <p>
+          <strong>Required skills:</strong>
+          <span>${escapeHtml(requiredSkillSummary)}</span>
+        </p>
+        <p>
+          <strong>Preferred skills:</strong>
+          <span>${escapeHtml(preferredSkillSummary)}</span>
+        </p>
       </div>
 
 
@@ -1025,7 +1232,7 @@ function renderJobs(jobs) {
           data-action="edit-job"
           data-job-id="${job.id}"
         >
-          âœŽ
+          ✎
         </button>
 
         <button
@@ -1034,7 +1241,7 @@ function renderJobs(jobs) {
           data-action="delete-job"
           data-job-id="${job.id}"
         >
-          Ã—
+          ×
         </button>
 
       </div>
@@ -1274,6 +1481,11 @@ document.addEventListener(
     if (action === "advisor") {
 
       openAdvisor();
+    }
+
+
+    if (action === "llm-test") {
+      testLlmProvider(event.target.closest("[data-action='llm-test']"));
     }
 
 
@@ -1793,7 +2005,7 @@ jobForm.addEventListener(
       showToast("Could not connect to the server.");
     } finally {
       submitButton.disabled = false;
-      submitButton.textContent = "Add job and analyze skills â†’";
+      submitButton.textContent = "Add job and analyze skills →";
     }
   }
 );
@@ -1809,14 +2021,27 @@ function displayMatchResult(data) {
     data.job_title || "Job match";
 
   document.querySelector("#job-detail-meta").textContent =
-    `Resume ${data.resume_id} Â· Job ${data.job_id}`;
+    `Resume ${data.resume_id} · Job ${data.job_id}`;
 
   const suitabilityStatus =
     document.querySelector("#suitability-status");
 
+  const scoreCard = document.querySelector(".match-score");
+  const unavailableMessage = document.querySelector("#match-unavailable");
+  const hasSkillData =
+    data.skill_data_available !== false &&
+    typeof data.match_score === "number";
+
+  scoreCard.hidden = !hasSkillData;
+  unavailableMessage.hidden = hasSkillData;
+  if (!hasSkillData) {
+    unavailableMessage.textContent =
+      "This job listing has no required or preferred skills, so a match percentage cannot be calculated.";
+  }
+
   suitabilityStatus.classList.toggle(
     "not-suitable",
-    !data.is_suitable
+    hasSkillData && !data.is_suitable
   );
 
   document.querySelector("#suitability-label").textContent =
@@ -1827,32 +2052,64 @@ function displayMatchResult(data) {
     );
 
   document.querySelector("#match-score").textContent =
-    `${data.match_score ?? 0}%`;
+    hasSkillData ? `${data.match_score}%` : "";
+  document.querySelector("#match-score-label").textContent =
+    data.score_label || "Skill match";
 
   document.querySelector("#match-explanation-text").textContent =
     data.explanation || "No explanation was returned.";
 
-  renderList("#matched-skills", data.matched_skills);
-  renderList("#missing-skills", data.missing_skills);
-  renderList(
+  renderSkillChips("#matched-skills", data.matched_skills, "Matched");
+  renderSkillChips("#missing-skills", data.missing_skills, "Missing");
+  renderSkillChips(
     "#preferred-matched-skills",
-    data.preferred_matched_skills
+    data.preferred_matched_skills,
+    "Preferred"
   );
 
-  renderImprovementPlan(data.improvement_plan);
+  renderImprovementPlan(data.improvement_plan, hasSkillData);
 
   document.querySelector("#job-detail-loading").hidden = true;
   document.querySelector("#job-detail-result").hidden = false;
 }
 
+function renderSkillChips(selector, items = [], label) {
+  const container = document.querySelector(selector);
+  container.innerHTML = "";
 
-function renderImprovementPlan(items = []) {
+  const skills = Array.isArray(items)
+    ? items.filter((skill) => typeof skill === "string" && skill.trim())
+    : [];
+  if (!skills.length) {
+    container.textContent = "None found";
+    return;
+  }
+
+  skills.forEach((skill) => {
+    const chip = document.createElement("span");
+    chip.className = `skill-chip skill-chip-${label.toLowerCase()}`;
+
+    const chipLabel = document.createElement("small");
+    chipLabel.textContent = label;
+    chip.appendChild(chipLabel);
+
+    const value = document.createElement("strong");
+    value.textContent = skill;
+    chip.appendChild(value);
+    container.appendChild(chip);
+  });
+}
+
+
+function renderImprovementPlan(items = [], hasSkillData = true) {
 
   const container = document.querySelector("#improvement-plan");
   container.innerHTML = "";
 
-  if (!items || !items.length) {
-    container.textContent = "Keep building evidence through practical projects.";
+  if (!Array.isArray(items) || !items.length) {
+    container.textContent = hasSkillData
+      ? "No required skill gaps were identified."
+      : "This job has no defined skills, so actions cannot be suggested.";
     return;
   }
 
@@ -1972,7 +2229,7 @@ function renderAdvisorList(selector, items = []) {
   const container = document.querySelector(selector);
   container.innerHTML = "";
 
-  if (!items || !items.length) {
+  if (!Array.isArray(items) || !items.length) {
     container.textContent = "No recommendations yet.";
     return;
   }
@@ -1980,7 +2237,43 @@ function renderAdvisorList(selector, items = []) {
   items.forEach((item) => {
     const element = document.createElement("div");
     element.className = "advisor-list-item";
-    element.textContent = item;
+
+    if (typeof item === "string") {
+      element.textContent = item;
+      container.appendChild(element);
+      return;
+    }
+
+    if (!item || typeof item !== "object" || !item.name) return;
+
+    const title = document.createElement("strong");
+    title.textContent = item.name;
+    element.appendChild(title);
+
+    if (item.provider) {
+      const provider = document.createElement("span");
+      provider.className = "advisor-provider";
+      provider.textContent = item.provider;
+      element.appendChild(provider);
+    }
+
+    if (item.link) {
+      const link = document.createElement("a");
+      link.href = item.link;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "Open resource";
+      element.appendChild(link);
+    } else if (item.search_keywords) {
+      const keywords = document.createElement("p");
+      keywords.textContent = `Search for: ${item.search_keywords}`;
+      element.appendChild(keywords);
+    }
+
     container.appendChild(element);
   });
+
+  if (!container.childElementCount) {
+    container.textContent = "No verified recommendations yet.";
+  }
 }
