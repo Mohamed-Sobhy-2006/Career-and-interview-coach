@@ -373,19 +373,28 @@ select:focus-visible,
 
 /* ---------- focused chat workspace ---------- */
 
+.app-shell:has(.coach-page.active-view) {
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
+}
+
 .content-wrap:has(.coach-page.active-view) {
   max-width: none;
   display: flex;
-  height: calc(100dvh - 75px);
+  flex: 1 1 0;
+  width: 100%;
+  height: auto;
   min-height: 0;
-  padding: 14px 28px;
+  padding: 10px clamp(16px, 2.4vw, 36px) 14px;
   overflow: hidden;
 }
 
 .main-content:has(.coach-page.active-view) {
   display: flex;
+  height: 100%;
   min-height: 0;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   flex-direction: column;
   overflow: hidden;
 }
@@ -397,8 +406,8 @@ select:focus-visible,
 .coach-page.active-view {
   display: flex;
   width: 100%;
-  max-width: 1240px;
-  height: 100%;
+  max-width: 1500px;
+  height: auto;
   flex: 1 1 auto;
   flex-direction: column;
   min-width: 0;
@@ -566,6 +575,8 @@ select:focus-visible,
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
+  width: 100%;
+  min-width: 0;
   min-height: 0;
   margin: 0;
   padding: 0;
@@ -576,6 +587,8 @@ select:focus-visible,
 .coach-log {
   display: flex;
   flex: 1;
+  width: 100%;
+  min-width: 0;
   flex-direction: column;
   gap: 14px;
   min-height: 0;
@@ -725,7 +738,7 @@ select:focus-visible,
 }
 
 @media (max-width: 780px) {
-  .content-wrap:has(.coach-page.active-view) { height: calc(100dvh - 75px); padding: 10px 16px; }
+  .content-wrap:has(.coach-page.active-view) { padding: 10px 16px; }
   .coach-page { width: 100%; max-width: none; flex: 1 1 auto; }
   .coach-toolbar { align-items: flex-start; flex-direction: column; gap: 10px; }
   .coach-title-block { flex: 0 0 auto; width: 100%; }
@@ -750,7 +763,7 @@ select:focus-visible,
 }
 
 @media (max-width: 400px) {
-  .content-wrap:has(.coach-page.active-view) { height: calc(100dvh - 64px); padding-inline: 12px; }
+  .content-wrap:has(.coach-page.active-view) { padding-inline: 12px; }
   .main-content:has(.coach-page.active-view) > .topbar { flex-basis: 64px; }
   .coach-toolbar-controls { display: flex; gap: 7px; }
   .coach-resume { flex: 1 1 100%; width: 100%; }

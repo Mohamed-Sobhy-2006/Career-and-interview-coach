@@ -1544,7 +1544,9 @@ def test_coach_layout_uses_in_flow_composer_and_persona_badge():
     assert "left: 255px" not in css
     assert "max-height: 42vh" not in css
     assert ".coach-toolbar {\n  display: flex;\n  flex-wrap: nowrap;" in css
-    assert ".coach-page.active-view" in css and "max-width: 1240px;" in css
+    assert ".coach-page.active-view" in css and "max-width: 1500px;" in css
+    assert ".app-shell:has(.coach-page.active-view)" in css
+    assert ".content-wrap:has(.coach-page.active-view)" in css
     assert ".coach-suggestions {\n  display: flex;\n  flex-wrap: wrap;" in css
     assert "@media (max-width: 1100px)" in css
 
